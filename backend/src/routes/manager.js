@@ -19,6 +19,7 @@ import {
 import { addElectricity, getSettings, ensureDues, receiptNo, settlementNo, recordPaymentTransaction } from '../billing.js';
 import { sendWhatsApp } from '../notify.js';
 import { ensureDefaultWorkspaceAndProperties, getEffectivePermissions, hasManagerPermission } from '../workspace.js';
+import { claimOtherRoomBedsForSolo, releaseAllHoldsForTenant, syncHostAfterHoldChange } from '../roomHold.js';
 import { HttpError, isDate, isMonth, monthStr, normPhone, todayStr, wrap } from '../util.js';
 
 const r = Router(); // mounted for roles: manager, malik
@@ -204,12 +205,21 @@ r.get('/tenants', wrap(async (_req, res) => {
 }));
 
 r.post('/tenants/quick-allot', wrap(async (req, res) => {
-  const { name, bedId, rent: customRent, deposit: customDeposit, bookingAmount = 2000 } = req.body;
+  const { name, bedId, rent: customRent, deposit: customDeposit, bookingAmount = 2000, occupyFullRoom = false, adjustHostRent } = req.body;
   const phone = normPhone(req.body.phone);
   if (!name?.trim() || phone.length !== 10) throw new HttpError(400, 'Name and 10-digit mobile number are required');
   if (!bedId) throw new HttpError(400, 'Please select a bed');
 
-  const bed = await Bed.findOneAndUpdate({ _id: bedId, status: 'vacant' }, { status: 'occupied', vacantSince: null }, { new: true }).populate('room');
+  const existingBed = await Bed.findById(bedId);
+  if (!existingBed) throw new HttpError(404, 'Bed not found');
+  const prevStatus = existingBed.status;
+  const prevHeldBy = existingBed.heldBy;
+
+  const bed = await Bed.findOneAndUpdate(
+    { _id: bedId, $or: [{ status: 'vacant' }, { heldBy: { $ne: null } }] },
+    { status: 'occupied', vacantSince: null, heldBy: null },
+    { new: true },
+  ).populate('room');
   if (!bed) throw new HttpError(409, 'This bed is no longer available');
 
   try {
@@ -240,6 +250,12 @@ r.post('/tenants/quick-allot', wrap(async (req, res) => {
       docs: { policeVerification: 'pending' },
     });
 
+    if (prevHeldBy) {
+      await syncHostAfterHoldChange(prevHeldBy, adjustHostRent);
+    } else if (occupyFullRoom) {
+      await claimOtherRoomBedsForSolo(bed.room?._id || bed.room, bed._id, tenant._id);
+    }
+
     await sendWhatsApp(phone, 'onboarding_invite', {
       name: tenant.name,
       room: bed.room?.number,
@@ -254,7 +270,10 @@ r.post('/tenants/quick-allot', wrap(async (req, res) => {
       invitePath: `/onboard/${inviteToken}`,
     });
   } catch (e) {
-    await Bed.updateOne({ _id: bed._id }, { status: 'vacant', vacantSince: new Date() });
+    await Bed.updateOne(
+      { _id: bed._id },
+      { status: prevStatus, heldBy: prevHeldBy || null, vacantSince: prevStatus === 'vacant' ? new Date() : null },
+    );
     throw e;
   }
 }));
@@ -344,13 +363,26 @@ r.patch('/leaves/:id/acknowledge', wrap(async (req, res) => {
 
 r.get('/beds/vacant', wrap(async (_req, res) => {
   const [beds, settings] = await Promise.all([
-    Bed.find({ status: 'vacant' }).populate({ path: 'room', populate: { path: 'block' } }).sort({ label: 1 }),
+    Bed.find({ $or: [{ status: 'vacant' }, { heldBy: { $ne: null } }] })
+      .populate({ path: 'room', populate: { path: 'block' } })
+      .populate('heldBy', 'name rent phone')
+      .sort({ label: 1 }),
     getSettings(),
   ]);
+  const roomIds = Array.from(new Set(beds.map((b) => String(b.room?._id || '')).filter(Boolean)));
+  const allRoomBeds = roomIds.length
+    ? await Bed.find({ room: { $in: roomIds } }).select('room status rent')
+    : [];
   const defaults = settings.sharingDefaults || [];
   const list = beds.map((b) => {
     const sharingType = b.room?.sharingType || 2;
     const tier = defaults.find((d) => d.sharingType === sharingType);
+    const sameRoomBeds = allRoomBeds.filter((rb) => String(rb.room) === String(b.room?._id));
+    const otherVacant = sameRoomBeds.filter((rb) => String(rb._id) !== String(b._id) && rb.status === 'vacant');
+    const roomTotalRent = sameRoomBeds.reduce(
+      (sum, rb) => (String(rb._id) === String(b._id) || rb.status === 'vacant' ? sum + (rb.rent || 0) : sum),
+      0,
+    );
     return {
       _id: b._id,
       label: b.label,
@@ -358,6 +390,12 @@ r.get('/beds/vacant', wrap(async (_req, res) => {
       deposit: tier?.deposit || (b.rent * 2),
       maintenance: tier?.maintenance || 1000,
       bookingAmount: tier?.bookingAmount || 1500,
+      isRoomHold: Boolean(b.heldBy),
+      heldByTenantId: b.heldBy?._id || null,
+      heldByName: b.heldBy?.name || null,
+      heldByRent: b.heldBy?.rent || null,
+      otherVacantInRoom: b.heldBy ? 0 : otherVacant.length,
+      roomTotalRent: roomTotalRent || b.rent,
       room: {
         _id: b.room?._id,
         number: b.room?.number,
@@ -371,7 +409,7 @@ r.get('/beds/vacant', wrap(async (_req, res) => {
 }));
 
 r.post('/tenants', wrap(async (req, res) => {
-  const { name, bedId, docs = {} } = req.body;
+  const { name, bedId, docs = {}, occupyFullRoom = false, adjustHostRent } = req.body;
   const phone = normPhone(req.body.phone);
   const rent = Number(req.body.rent), deposit = Number(req.body.deposit || 0), foodCharge = Number(req.body.foodCharge || 0);
   if (!name?.trim() || phone.length !== 10) throw new HttpError(400, 'Name and 10-digit mobile number are required');
@@ -384,8 +422,17 @@ r.post('/tenants', wrap(async (req, res) => {
     throw new HttpError(409, 'This tenant is already assigned to an active bed');
   }
 
+  const existingBed = await Bed.findById(bedId);
+  if (!existingBed) throw new HttpError(404, 'Bed not found');
+  const prevStatus = existingBed.status;
+  const prevHeldBy = existingBed.heldBy;
+
   // Claim the bed atomically so two managers can't give it to two people.
-  const bed = await Bed.findOneAndUpdate({ _id: bedId, status: 'vacant' }, { status: 'occupied', vacantSince: null }, { new: true });
+  const bed = await Bed.findOneAndUpdate(
+    { _id: bedId, $or: [{ status: 'vacant' }, { heldBy: { $ne: null } }] },
+    { status: 'occupied', vacantSince: null, heldBy: null },
+    { new: true },
+  );
   if (!bed) throw new HttpError(409, 'This bed is no longer vacant');
   try {
     if (user) { user.active = true; user.name = name.trim(); await user.save(); }
@@ -397,10 +444,18 @@ r.post('/tenants', wrap(async (req, res) => {
         policeVerification: docs.policeVerification === 'done' ? 'done' : 'pending',
       },
     });
+    if (prevHeldBy) {
+      await syncHostAfterHoldChange(prevHeldBy, adjustHostRent);
+    } else if (occupyFullRoom) {
+      await claimOtherRoomBedsForSolo(bed.room, bed._id, tenant._id);
+    }
     await sendWhatsApp(phone, 'welcome', { name: tenant.name });
     res.status(201).json(tenant);
   } catch (e) {
-    await Bed.updateOne({ _id: bed._id }, { status: 'vacant', vacantSince: new Date() });
+    await Bed.updateOne(
+      { _id: bed._id },
+      { status: prevStatus, heldBy: prevHeldBy || null, vacantSince: prevStatus === 'vacant' ? new Date() : null },
+    );
     throw e;
   }
 }));
@@ -581,8 +636,9 @@ r.post('/tenants/:id/checkout-settle', wrap(async (req, res) => {
   await t.save();
 
   if (t.bed) {
-    await Bed.updateOne({ _id: t.bed._id }, { status: 'vacant', vacantSince: new Date() });
+    await Bed.updateOne({ _id: t.bed._id }, { status: 'vacant', heldBy: null, vacantSince: new Date() });
   }
+  await releaseAllHoldsForTenant(t._id);
   await User.updateOne({ _id: t.user }, { active: false });
 
   await sendWhatsApp(t.phone, 'checkout_settlement', {
@@ -611,7 +667,8 @@ r.post('/tenants/:id/checkout', wrap(async (req, res) => {
   // Legacy route redirecting to quick settlement
   const t = await Tenant.findOneAndUpdate({ _id: req.params.id, status: { $in: ['active', 'notice'] } }, { status: 'left', leftOn: new Date() }, { new: true });
   if (!t) throw new HttpError(404, 'Tenant not found');
-  await Bed.updateOne({ _id: t.bed }, { status: 'vacant', vacantSince: new Date() });
+  await Bed.updateOne({ _id: t.bed }, { status: 'vacant', heldBy: null, vacantSince: new Date() });
+  await releaseAllHoldsForTenant(t._id);
   await User.updateOne({ _id: t.user }, { active: false });
   res.json({ ok: true, deposit: t.deposit });
 }));

@@ -192,7 +192,88 @@ export function Complaints() {
 }
 
 // ---- Tenants ----
-const blank = { name: '', phone: '', bedId: '', rent: '', foodCharge: '', deposit: '', docs: { idProof: '', photo: '', agreement: '', policeVerification: 'pending' } };
+const blank = { name: '', phone: '', bedId: '', rent: '', foodCharge: '', deposit: '', occupyFullRoom: false, adjustHostRent: '', docs: { idProof: '', photo: '', agreement: '', policeVerification: 'pending' } };
+
+function BedOptionsList({ beds = [] }) {
+  const vacant = beds.filter((b) => !b.isRoomHold);
+  const held = beds.filter((b) => b.isRoomHold);
+  return (
+    <>
+      {vacant.length > 0 && (
+        <optgroup label="Vacant Beds">
+          {vacant.map((b) => (
+            <option key={b._id} value={b._id}>
+              Room {b.room?.number || b.room} · Bed {b.label} ({b.room?.sharingType || 2}-Sharing) · {b.room?.block || 'Main Wing'} · {inr(b.rent)}/mo
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {held.length > 0 && (
+        <optgroup label="Full-Room Held Beds (Add Roommate)">
+          {held.map((b) => (
+            <option key={b._id} value={b._id}>
+              Room {b.room?.number || b.room} · Bed {b.label} (Held by {b.heldByName} · Add Roommate) · {inr(b.rent)}/mo
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
+  );
+}
+
+function BedRoomHoldControls({
+  selectedBed,
+  occupyFullRoom,
+  onToggleFullRoom,
+  adjustHostRent,
+  onChangeAdjustHostRent,
+}) {
+  if (!selectedBed) return null;
+  if (selectedBed.isRoomHold) {
+    return (
+      <div className="p-3 rounded-xl bg-primary-soft/30 border border-primary/30 flex flex-col gap-2 text-xs">
+        <span className="font-bold text-primary">
+          Adding Roommate to share Room {selectedBed.room?.number} with {selectedBed.heldByName}
+        </span>
+        <span className="text-[11px] text-ink-2">
+          {selectedBed.heldByName} currently holds this bed solo ({inr(selectedBed.heldByRent || selectedBed.rent)}/mo).
+        </span>
+        <label className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="font-semibold text-ink">Adjust {selectedBed.heldByName}&apos;s rent (₹):</span>
+          <input
+            type="number"
+            min="0"
+            placeholder="Leave blank to keep"
+            value={adjustHostRent}
+            onChange={(e) => onChangeAdjustHostRent(e.target.value)}
+            className="w-32 px-2.5 py-1 rounded-lg bg-surface border border-line text-xs font-bold text-ink tabular-nums"
+          />
+        </label>
+      </div>
+    );
+  }
+  if ((selectedBed.otherVacantInRoom || 0) > 0) {
+    return (
+      <label className="p-3 rounded-xl bg-surface-2 border border-line flex items-start gap-2.5 cursor-pointer select-none text-xs">
+        <input
+          type="checkbox"
+          checked={occupyFullRoom}
+          onChange={(e) => onToggleFullRoom(e.target.checked)}
+          className="mt-0.5 w-4 h-4 accent-primary"
+        />
+        <span className="flex flex-col gap-0.5">
+          <b className="text-ink">
+            Occupy complete Room {selectedBed.room?.number} independently (hold {selectedBed.otherVacantInRoom} other vacant bed{selectedBed.otherVacantInRoom > 1 ? 's' : ''})
+          </b>
+          <span className="text-[11px] text-ink-2">
+            No duplicate tenant profile needed — you can assign a roommate to the held bed later anytime.
+          </span>
+        </span>
+      </label>
+    );
+  }
+  return null;
+}
 
 export function Tenants() {
   const { user } = useAuth();
@@ -248,13 +329,15 @@ export function Tenants() {
   const setDoc = (k, v) => setF({ ...f, docs: { ...f.docs, [k]: v } });
   const pickBed = (id) => {
     const b = beds.data?.find((x) => x._id === id);
-    if (!b) return setF({ ...f, bedId: '' });
+    if (!b) return setF({ ...f, bedId: '', occupyFullRoom: false, adjustHostRent: '' });
     setF({
       ...f,
       bedId: id,
       rent: b.rent || f.rent,
       deposit: b.deposit || (b.rent * 2) || f.deposit,
       foodCharge: f.foodCharge || 1000,
+      occupyFullRoom: false,
+      adjustHostRent: b.isRoomHold ? String(b.rent || '') : '',
     });
   };
 
@@ -262,7 +345,11 @@ export function Tenants() {
     e?.preventDefault();
     setBusy(true); setMsg({ text: '' });
     try {
-      await api('/manager/tenants', { method: 'POST', body: f });
+      const payload = {
+        ...f,
+        adjustHostRent: f.adjustHostRent !== '' ? Number(f.adjustHostRent) : undefined,
+      };
+      await api('/manager/tenants', { method: 'POST', body: payload });
       setF(blank); setAdding(false); setMsg({ text: 'Tenant saved successfully. Bed is now marked occupied ✓' }); reload(); beds.reload();
     } catch (e) { setMsg({ text: e.message, bad: true }); } finally { setBusy(false); }
   };
@@ -290,12 +377,8 @@ export function Tenants() {
               required
               className="w-full px-3.5 py-2.5 rounded-xl bg-surface border border-line text-ink font-body text-sm focus:border-primary focus:ring-1 focus:ring-primary focus:outline-none"
             >
-              <option value="">Select vacant bed</option>
-              {beds.data?.map((b) => (
-                <option key={b._id} value={b._id}>
-                  Room {b.room?.number || b.room} (Bed {b.label?.split('-')[1] || b.label}) · {b.room?.sharingType ? `${b.room.sharingType}-Sharing` : ''} · {b.room?.block || ''} · ₹{b.rent}/mo
-                </option>
-              ))}
+              <option value="">Select vacant or held bed</option>
+              <BedOptionsList beds={beds.data} />
             </select>
           </label>
 
@@ -308,6 +391,18 @@ export function Tenants() {
               </div>
             </div>
           )}
+
+          <BedRoomHoldControls
+            selectedBed={selectedBed}
+            occupyFullRoom={f.occupyFullRoom}
+            onToggleFullRoom={(checked) => setF((prev) => ({
+              ...prev,
+              occupyFullRoom: checked,
+              rent: checked ? String(selectedBed?.roomTotalRent || prev.rent) : String(selectedBed?.rent || prev.rent),
+            }))}
+            adjustHostRent={f.adjustHostRent}
+            onChangeAdjustHostRent={(val) => setF((prev) => ({ ...prev, adjustHostRent: val }))}
+          />
 
           <label className="flex flex-col gap-1.5">
             <span className="font-label text-xs font-semibold text-ink-2">Full Name</span>
@@ -507,16 +602,23 @@ export function Tenants() {
                         </p>
                       </div>
                     </div>
-                    {isOnNotice && (
-                      <span className="px-2.5 py-0.5 rounded-full bg-warning-soft text-on-warning-soft text-xs font-bold shrink-0">
-                        Notice
-                      </span>
-                    )}
-                    {isInvited && (
-                      <span className="px-2.5 py-0.5 rounded-full bg-primary-soft text-primary text-xs font-bold shrink-0">
-                        ⚡ Invite Sent
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {t.fullRoom && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-primary-soft text-primary text-xs font-bold shrink-0">
+                          Full Room (Solo)
+                        </span>
+                      )}
+                      {isOnNotice && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-warning-soft text-on-warning-soft text-xs font-bold shrink-0">
+                          Notice
+                        </span>
+                      )}
+                      {isInvited && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-primary-soft text-primary text-xs font-bold shrink-0">
+                          ⚡ Invite Sent
+                        </span>
+                      )}
+                    </div>
                   </header>
 
                   {isInvited && (
@@ -915,6 +1017,8 @@ export function QuickAllotModal({ beds = [], onClose, onSuccess }) {
   const [rent, setRent] = useState('');
   const [deposit, setDeposit] = useState('');
   const [bookingAmount, setBookingAmount] = useState('2000');
+  const [occupyFullRoom, setOccupyFullRoom] = useState(false);
+  const [adjustHostRent, setAdjustHostRent] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -925,6 +1029,8 @@ export function QuickAllotModal({ beds = [], onClose, onSuccess }) {
       setRent(String(b0.rent || 7500));
       setDeposit(String(b0.deposit || (b0.rent ? b0.rent * 2 : 15000)));
       setBookingAmount(String(b0.bookingAmount || 2000));
+      setOccupyFullRoom(false);
+      setAdjustHostRent(b0.isRoomHold ? String(b0.rent || '') : '');
     }
   }, [beds, bedId]);
 
@@ -935,8 +1041,12 @@ export function QuickAllotModal({ beds = [], onClose, onSuccess }) {
       setRent(String(b.rent || 7500));
       setDeposit(String(b.deposit || (b.rent ? b.rent * 2 : 15000)));
       setBookingAmount(String(b.bookingAmount || 2000));
+      setOccupyFullRoom(false);
+      setAdjustHostRent(b.isRoomHold ? String(b.rent || '') : '');
     }
   };
+
+  const selectedBed = beds.find((x) => x._id === bedId);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -956,6 +1066,8 @@ export function QuickAllotModal({ beds = [], onClose, onSuccess }) {
           rent: Number(rent),
           deposit: Number(deposit),
           bookingAmount: Number(bookingAmount),
+          occupyFullRoom: !selectedBed?.isRoomHold && occupyFullRoom,
+          adjustHostRent: selectedBed?.isRoomHold && adjustHostRent !== '' ? Number(adjustHostRent) : undefined,
         },
       });
       onSuccess(res);
@@ -1021,14 +1133,21 @@ export function QuickAllotModal({ beds = [], onClose, onSuccess }) {
                 onChange={(e) => handleBedChange(e.target.value)}
                 className="w-full px-3.5 py-2 rounded-xl bg-surface border border-line text-ink font-body text-sm focus:border-primary focus:outline-none"
               >
-                {beds?.map((b) => (
-                  <option key={b._id} value={b._id}>
-                    Room {b.room?.number || b.roomNumber} · Bed {b.label} ({b.room?.sharingType || 2}-Sharing) · {inr(b.rent)}/mo
-                  </option>
-                ))}
+                <BedOptionsList beds={beds} />
               </select>
             )}
           </label>
+
+          <BedRoomHoldControls
+            selectedBed={selectedBed}
+            occupyFullRoom={occupyFullRoom}
+            onToggleFullRoom={(checked) => {
+              setOccupyFullRoom(checked);
+              setRent(String(checked ? (selectedBed?.roomTotalRent || rent) : (selectedBed?.rent || rent)));
+            }}
+            adjustHostRent={adjustHostRent}
+            onChangeAdjustHostRent={setAdjustHostRent}
+          />
 
           <div className="grid grid-cols-2 gap-2.5">
             <label className="flex flex-col gap-1">

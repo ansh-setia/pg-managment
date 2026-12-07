@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { api } from '../api.js';
 import { ErrorBox, Loading, fmtDate, fmtTime, inr, useLoad } from '../components.jsx';
+import { PropertyCreationForm } from '../components/CreateListingModal.jsx';
 
 export default function Managers() {
   const { data, error, reload } = useLoad(() => api('/owner/managers'));
@@ -120,14 +121,6 @@ export default function Managers() {
           <p className="font-body text-sm text-ink-2">Manage your staff, property assignments and access permissions.</p>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setAddPropertyModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-surface border border-line text-ink font-label text-xs font-semibold hover:bg-surface-2 transition-colors shrink-0"
-          >
-            <span className="material-symbols-outlined text-[16px]">domain_add</span>
-            <span>+ New PG</span>
-          </button>
           <button
             type="button"
             onClick={() => setAddModalOpen(true)}
@@ -1459,46 +1452,6 @@ function ManagerActivityModal({ manager, isOpen, onClose }) {
 export function AddPropertyModal({ managers = [], isOpen, onClose, onSuccess }) {
   if (!isOpen) return null;
 
-  const [name, setName] = useState('');
-  const [address, setAddress] = useState('');
-  const [city, setCity] = useState('');
-  const [managerChoice, setManagerChoice] = useState('existing'); // 'existing' | 'new' | 'none'
-  const [selectedManagerId, setSelectedManagerId] = useState(managers[0]?.id || '');
-  const [newMgrName, setNewMgrName] = useState('');
-  const [newMgrPhone, setNewMgrPhone] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (!name.trim()) {
-      setError('Property name is required');
-      return;
-    }
-
-    setBusy(true);
-    setError('');
-
-    try {
-      const payload = {
-        name: name.trim(),
-        address: address.trim(),
-        city: city.trim(),
-        managerId: managerChoice === 'existing' ? selectedManagerId : undefined,
-        managerName: managerChoice === 'new' ? newMgrName.trim() : undefined,
-        managerPhone: managerChoice === 'new' ? newMgrPhone.trim() : undefined,
-      };
-
-      const res = await api('/owner/properties', { method: 'POST', body: payload });
-      onSuccess(`PG Property "${res.property.name}" created successfully ✓`, res);
-      onClose();
-    } catch (err) {
-      setError(err.message || 'Failed to create property');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
       <div className="w-full max-w-lg bg-surface rounded-3xl shadow-2xl border border-line flex flex-col max-h-[90vh] overflow-hidden animate-in fade-in zoom-in-95 duration-200">
@@ -1510,121 +1463,16 @@ export function AddPropertyModal({ managers = [], isOpen, onClose, onSuccess }) 
           <button type="button" onClick={onClose} className="w-8 h-8 rounded-full bg-surface-2 flex items-center justify-center text-ink-2 hover:text-ink text-sm">✕</button>
         </div>
 
-        <form onSubmit={handleSubmit} className="overflow-y-auto flex-1 p-5 sm:p-6 flex flex-col gap-4">
-          {error && <div className="p-3 rounded-2xl bg-danger-soft text-on-danger-soft text-xs font-semibold">{error}</div>}
-
-          <label className="flex flex-col gap-1">
-            <span className="font-label text-xs font-semibold text-ink-2">Property / PG Name</span>
-            <input
-              type="text"
-              required
-              placeholder="e.g. Green View Residency (Girls Wing)"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="px-3.5 py-2.5 rounded-xl bg-surface border border-line text-ink font-bold text-sm focus:border-primary focus:outline-none"
-            />
-          </label>
-
-          <div className="grid grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1">
-              <span className="font-label text-xs font-semibold text-ink-2">Address / Landmark</span>
-              <input
-                type="text"
-                placeholder="e.g. Near North Campus"
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                className="px-3.5 py-2 rounded-xl bg-surface border border-line text-ink text-xs focus:border-primary focus:outline-none"
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="font-label text-xs font-semibold text-ink-2">City</span>
-              <input
-                type="text"
-                placeholder="e.g. Delhi"
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                className="px-3.5 py-2 rounded-xl bg-surface border border-line text-ink text-xs focus:border-primary focus:outline-none"
-              />
-            </label>
-          </div>
-
-          {/* Section: Assign Manager during creation */}
-          <div className="flex flex-col gap-2 pt-1 border-t border-line">
-            <span className="font-label text-xs font-bold text-primary uppercase">Assign Manager</span>
-            <div className="flex flex-col gap-1.5 text-xs">
-              {managers.length > 0 && (
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    name="mgrChoice"
-                    checked={managerChoice === 'existing'}
-                    onChange={() => setManagerChoice('existing')}
-                    className="accent-primary"
-                  />
-                  <span>Select existing manager</span>
-                </label>
-              )}
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="radio"
-                  name="mgrChoice"
-                  checked={managerChoice === 'new'}
-                  onChange={() => setManagerChoice('new')}
-                  className="accent-primary"
-                />
-                <span>Invite new manager</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="radio"
-                  name="mgrChoice"
-                  checked={managerChoice === 'none'}
-                  onChange={() => setManagerChoice('none')}
-                  className="accent-primary"
-                />
-                <span>I'll manage this property myself</span>
-              </label>
-            </div>
-
-            {managerChoice === 'existing' && managers.length > 0 && (
-              <select
-                value={selectedManagerId}
-                onChange={(e) => setSelectedManagerId(e.target.value)}
-                className="mt-1 px-3.5 py-2 rounded-xl bg-surface border border-line text-xs font-semibold text-ink focus:border-primary focus:outline-none"
-              >
-                {managers.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name} (+91 {m.phone})</option>
-                ))}
-              </select>
-            )}
-
-            {managerChoice === 'new' && (
-              <div className="grid grid-cols-2 gap-2 mt-1">
-                <input
-                  type="text"
-                  placeholder="Manager Name"
-                  value={newMgrName}
-                  onChange={(e) => setNewMgrName(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-surface border border-line text-xs focus:border-primary focus:outline-none"
-                />
-                <input
-                  type="tel"
-                  placeholder="10-digit Phone"
-                  value={newMgrPhone}
-                  onChange={(e) => setNewMgrPhone(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-surface border border-line text-xs focus:border-primary focus:outline-none"
-                />
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center justify-end gap-3 pt-3 border-t border-line">
-            <button type="button" onClick={onClose} disabled={busy} className="px-5 py-2.5 rounded-full border border-line text-xs font-semibold text-ink">Cancel</button>
-            <button type="submit" disabled={busy || !name.trim()} className="px-6 py-2.5 rounded-full bg-primary text-on-primary text-xs font-bold shadow-sm hover:opacity-95 disabled:opacity-50">
-              {busy ? 'Creating...' : 'Create PG Property'}
-            </button>
-          </div>
-        </form>
+        <div className="overflow-y-auto flex-1 p-5 sm:p-6">
+          <PropertyCreationForm
+            managers={managers}
+            onCancel={onClose}
+            onSuccess={(text, res) => {
+              onSuccess(text, res);
+              onClose();
+            }}
+          />
+        </div>
       </div>
     </div>
   );

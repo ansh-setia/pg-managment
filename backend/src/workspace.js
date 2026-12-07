@@ -22,7 +22,7 @@ export async function ensureDefaultWorkspaceAndProperties(ownerUser) {
     const def = await Property.create({
       workspace: ws._id,
       owner: ownerUser._id,
-      name: setting?.name || 'Unistayz Main PG',
+      name: setting?.name || 'Main PG',
       address: 'Main Campus Road',
       city: 'Delhi',
       contactPhone: setting?.contactPhone || ownerUser.phone,

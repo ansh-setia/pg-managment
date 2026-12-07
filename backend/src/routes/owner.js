@@ -4,6 +4,7 @@ import { Block, Room, Bed, Tenant, User, Payment, Settlement, Leave, Setting, Pr
 import { ensureDues, getSettings, receiptNo, recordPaymentTransaction, settlementNo } from '../billing.js';
 import { sendWhatsApp } from '../notify.js';
 import { ensureDefaultWorkspaceAndProperties, logActivity } from '../workspace.js';
+import { claimOtherRoomBedsForSolo, releaseRoomHoldBed, syncHostAfterHoldChange } from '../roomHold.js';
 import { HttpError, daysLate, daysSince, isMonth, monthStr, normPhone, wrap } from '../util.js';
 
 const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -287,6 +288,7 @@ r.get('/hierarchy', wrap(async (req, res) => {
 
   const activeTenants = allTenants.filter((t) => ['invited', 'active', 'notice'].includes(t.status));
   const occMap = new Map(activeTenants.map((t) => [String(t.bed), t]));
+  const tenantById = new Map(activeTenants.map((t) => [String(t._id), t]));
 
   const historyCountMap = new Map();
   const docsCountMap = new Map();
@@ -310,6 +312,7 @@ r.get('/hierarchy', wrap(async (req, res) => {
   const bedList = beds.map((b) => {
     const bid = String(b._id);
     const occ = occMap.get(bid);
+    const holdTenant = b.heldBy ? tenantById.get(String(b.heldBy)) : null;
     const bDocs = (b.documents?.length || 0) + (docsCountMap.get(bid) || 0);
     return {
       id: b._id,
@@ -319,12 +322,16 @@ r.get('/hierarchy', wrap(async (req, res) => {
       deposit: b.deposit ?? null,
       notes: b.notes || '',
       status: b.status,
+      isRoomHold: Boolean(b.heldBy),
+      heldBy: b.heldBy ? String(b.heldBy) : null,
+      heldByName: holdTenant?.name || null,
       tenant: occ?.name || null,
       tenantId: occ?._id || null,
       tenantPhone: occ?.phone || null,
       tenantStatus: occ?.status || null,
       tenantRent: occ?.rent ?? null,
       tenantDeposit: occ?.deposit ?? null,
+      fullRoom: Boolean(occ?.fullRoom),
       notice: occ?.status === 'notice' ? occ.notice : null,
       daysVacant: b.status === 'vacant' ? daysSince(b.vacantSince) : null,
       historyCount: historyCountMap.get(bid) || 0,
@@ -576,9 +583,10 @@ r.get('/beds', wrap(async (req, res) => {
   const filterPropId = req.query.propertyId && req.query.propertyId !== 'all' ? String(req.query.propertyId) : null;
   const [beds, allTenants] = await Promise.all([
     Bed.find().populate({ path: 'room', populate: { path: 'block' } }).sort({ label: 1 }),
-    Tenant.find().select('bed name status docs documents'),
+    Tenant.find().select('bed name status docs documents fullRoom'),
   ]);
   const occ = allTenants.filter((t) => ['invited', 'active', 'notice'].includes(t.status));
+  const tenantById = new Map(occ.map((t) => [String(t._id), t]));
   const filteredBeds = filterPropId
     ? beds.filter((b) => String(b.room?.property || b.room?.block?.property || '') === filterPropId)
     : beds;
@@ -586,6 +594,7 @@ r.get('/beds', wrap(async (req, res) => {
   const items = filteredBeds.map((b) => {
     const bid = String(b._id);
     const activeT = occ.find((t) => String(t.bed) === bid);
+    const holdTenant = b.heldBy ? tenantById.get(String(b.heldBy)) : null;
     const bedTenants = allTenants.filter((t) => String(t.bed) === bid);
     return {
       id: b._id,
@@ -600,8 +609,12 @@ r.get('/beds', wrap(async (req, res) => {
       rent: b.rent,
       deposit: b.deposit ?? null,
       status: b.status,
+      isRoomHold: Boolean(b.heldBy),
+      heldBy: b.heldBy ? String(b.heldBy) : null,
+      heldByName: holdTenant?.name || null,
       tenant: activeT?.name || null,
       tenantStatus: activeT?.status || null,
+      fullRoom: Boolean(activeT?.fullRoom),
       historyCount: bedTenants.length,
       docsCount: (b.documents?.length || 0) + bedTenants.reduce((s, t) => s + (t.docs?.idProof ? 1 : 0) + (t.docs?.photo ? 1 : 0) + (t.docs?.agreement ? 1 : 0) + (t.documents?.length || 0), 0),
       daysVacant: b.status === 'vacant' ? daysSince(b.vacantSince) : null,
@@ -623,9 +636,12 @@ async function buildBedDossier(bedId) {
   });
   if (!bed) throw new HttpError(404, 'Bed not found');
 
-  const [allocations, settings] = await Promise.all([
+  const [allocations, settings, roomBeds, roomTenants, heldByDoc] = await Promise.all([
     Tenant.find({ bed: bed._id }).sort({ joinedOn: -1, createdAt: -1 }),
     getSettings(),
+    bed.room?._id ? Bed.find({ room: bed.room._id }).sort({ label: 1 }) : [],
+    bed.room?._id ? Tenant.find({ room: bed.room._id, status: { $in: ['invited', 'active', 'notice'] } }).select('name phone rent status bed fullRoom') : [],
+    bed.heldBy ? Tenant.findById(bed.heldBy).select('name phone rent status bed fullRoom') : null,
   ]);
 
   const tenantIds = allocations.map((t) => t._id);
@@ -720,6 +736,32 @@ async function buildBedDossier(bedId) {
   const currentAllocation =
     formattedAllocations.find((a) => ['invited', 'active', 'notice'].includes(a.status)) || null;
 
+  const roomTenantByBed = new Map(roomTenants.map((t) => [String(t.bed), t]));
+  const roomTenantById = new Map(roomTenants.map((t) => [String(t._id), t]));
+  const roomBedSummaries = roomBeds.map((rb) => {
+    const tOcc = roomTenantByBed.get(String(rb._id));
+    const hOcc = rb.heldBy ? roomTenantById.get(String(rb.heldBy)) : null;
+    return {
+      id: rb._id,
+      label: rb.label,
+      rent: rb.rent,
+      status: rb.status,
+      isCurrentBed: String(rb._id) === String(bed._id),
+      isRoomHold: Boolean(rb.heldBy),
+      heldBy: rb.heldBy ? String(rb.heldBy) : null,
+      heldByName: hOcc?.name || null,
+      tenantId: tOcc?._id ? String(tOcc._id) : null,
+      tenantName: tOcc?.name || null,
+    };
+  });
+  const otherVacantCount = roomBeds.filter(
+    (rb) => String(rb._id) !== String(bed._id) && rb.status === 'vacant'
+  ).length;
+  const roomSuggestedFullRent = roomBeds.reduce(
+    (sum, rb) => (String(rb._id) === String(bed._id) || rb.status === 'vacant' ? sum + (rb.rent || 0) : sum),
+    0
+  );
+
   return {
     bed: {
       id: bed._id,
@@ -728,10 +770,24 @@ async function buildBedDossier(bedId) {
       deposit: bed.deposit ?? tier?.deposit ?? (bed.rent * 2),
       bookingAmount: tier?.bookingAmount ?? 1500,
       status: bed.status,
+      isRoomHold: Boolean(bed.heldBy),
       vacantSince: bed.vacantSince,
       notes: bed.notes || '',
       documents: bed.documents || [],
     },
+    heldBy: heldByDoc
+      ? {
+          tenantId: heldByDoc._id,
+          name: heldByDoc.name,
+          phone: heldByDoc.phone,
+          rent: heldByDoc.rent,
+          status: heldByDoc.status,
+          primaryBedId: heldByDoc.bed,
+        }
+      : null,
+    roomBeds: roomBedSummaries,
+    otherVacantCount,
+    roomSuggestedFullRent: roomSuggestedFullRent || bed.rent,
     room: bed.room
       ? {
           id: bed.room._id,
@@ -813,6 +869,8 @@ r.post('/beds/:id/allocate', wrap(async (req, res) => {
     historicalPaidAmount = 0,
     settlementDeductions = 0,
     settlementNotes = '',
+    occupyFullRoom = false,
+    adjustHostRent,
   } = req.body;
 
   if (!['active', 'invited', 'historical'].includes(mode)) {
@@ -935,10 +993,12 @@ r.post('/beds/:id/allocate', wrap(async (req, res) => {
     return res.status(201).json({ ok: true, tenant, dossier: await buildBedDossier(bed._id) });
   }
 
-  // Live allocation ('active' or 'invited')
+  // Live allocation ('active' or 'invited') - supports both vacant beds and full-room-held beds (adding a roommate)
+  const prevStatus = bed.status;
+  const prevHeldBy = bed.heldBy;
   const claimed = await Bed.findOneAndUpdate(
-    { _id: bed._id, status: 'vacant' },
-    { status: 'occupied', vacantSince: null, rent: finalRent },
+    { _id: bed._id, $or: [{ status: 'vacant' }, { heldBy: { $ne: null } }] },
+    { status: 'occupied', vacantSince: null, heldBy: null, rent: finalRent },
     { new: true },
   );
   if (!claimed) throw new HttpError(409, 'This bed is already occupied or on notice');
@@ -1004,6 +1064,12 @@ r.post('/beds/:id/allocate', wrap(async (req, res) => {
         : [],
     });
 
+    if (prevHeldBy) {
+      await syncHostAfterHoldChange(prevHeldBy, adjustHostRent);
+    } else if (occupyFullRoom) {
+      await claimOtherRoomBedsForSolo(bed.room?._id, bed._id, tenant._id);
+    }
+
     if (mode === 'active') {
       const m = joinDt.toISOString().slice(0, 7);
       await ensureDues(m, tenant._id);
@@ -1037,7 +1103,7 @@ r.post('/beds/:id/allocate', wrap(async (req, res) => {
       performedBy: req.user._id,
       targetUser: user._id,
       actionType: 'bed_allocated',
-      description: `Allocated Bed ${bed.label} to ${tenant.name} at ₹${finalRent}/mo (${mode})`,
+      description: `Allocated Bed ${bed.label} to ${tenant.name} at ₹${finalRent}/mo (${mode}${occupyFullRoom ? ', full room' : ''})`,
     });
 
     res.status(201).json({
@@ -1048,9 +1114,34 @@ r.post('/beds/:id/allocate', wrap(async (req, res) => {
       dossier: await buildBedDossier(bed._id),
     });
   } catch (err) {
-    await Bed.updateOne({ _id: bed._id }, { status: 'vacant', vacantSince: new Date() });
+    await Bed.updateOne(
+      { _id: bed._id },
+      { status: prevStatus, heldBy: prevHeldBy || null, vacantSince: prevStatus === 'vacant' ? new Date() : null },
+    );
     throw err;
   }
+}));
+
+r.post('/beds/:id/release-hold', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id);
+  if (!bed) throw new HttpError(404, 'Bed not found');
+  if (!bed.heldBy) throw new HttpError(400, 'This bed is not held under a full-room booking');
+  await releaseRoomHoldBed(bed._id, { adjustHostRent: req.body?.adjustHostRent });
+  res.json({ ok: true, dossier: await buildBedDossier(bed._id) });
+}));
+
+r.post('/beds/:id/hold-remaining', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id);
+  if (!bed) throw new HttpError(404, 'Bed not found');
+  const tenant = await Tenant.findOne({ bed: bed._id, status: { $in: ['invited', 'active', 'notice'] } });
+  if (!tenant) throw new HttpError(400, 'Allocate an occupant to this bed first');
+  const claimedLabels = await claimOtherRoomBedsForSolo(bed.room, bed._id, tenant._id);
+  if (!claimedLabels.length) throw new HttpError(400, 'No other vacant beds available in this room to hold');
+  if (req.body?.newRent != null && Number(req.body.newRent) > 0) {
+    tenant.rent = Number(req.body.newRent);
+    await tenant.save();
+  }
+  res.json({ ok: true, claimedLabels, dossier: await buildBedDossier(bed._id) });
 }));
 
 r.patch('/allocations/:tenantId', wrap(async (req, res) => {

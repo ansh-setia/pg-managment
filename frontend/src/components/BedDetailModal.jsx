@@ -64,6 +64,9 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
 
   // Allocate Vacant Bed Form state
   const [allocMode, setAllocMode] = useState('active'); // 'active' | 'invited'
+  const [occupyFullRoom, setOccupyFullRoom] = useState(false);
+  const [adjustHostRent, setAdjustHostRent] = useState('');
+  const [holdNewRent, setHoldNewRent] = useState('');
   const [allocForm, setAllocForm] = useState({
     name: '',
     phone: '',
@@ -147,6 +150,9 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
         deposit: prev.deposit || data.bed.deposit || (data.bed.rent ? data.bed.rent * 2 : 15000),
         bookingAmount: data.bed.bookingAmount || 2000,
       }));
+      setOccupyFullRoom(false);
+      setAdjustHostRent(data.heldBy ? String(data.bed.rent || '') : '');
+      setHoldNewRent(data.roomSuggestedFullRent ? String(data.roomSuggestedFullRent) : '');
       setHistForm((prev) => ({
         ...prev,
         rent: prev.rent || data.bed.rent || 7500,
@@ -275,6 +281,8 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
         initialPaidAmount: allocMode === 'active' ? Number(allocForm.initialPaidAmount || 0) : 0,
         initialPaymentMethod: allocForm.initialPaymentMethod,
         initialPaymentRef: allocForm.initialPaymentRef,
+        occupyFullRoom: !dossier?.heldBy && occupyFullRoom,
+        adjustHostRent: dossier?.heldBy && adjustHostRent !== '' ? Number(adjustHostRent) : undefined,
       };
       const res = await api(`/owner/beds/${bedId}/allocate`, { method: 'POST', body: payload });
       if (allocMode === 'invited') {
@@ -289,6 +297,38 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
           : `Bed ${dossier?.bed?.label} allocated to ${allocForm.name} ✓`,
         bad: false,
       });
+    } catch (err) {
+      setMsg({ text: err.message, bad: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReleaseHold = async () => {
+    setBusy(true);
+    setMsg({ text: '', bad: false });
+    try {
+      const res = await api(`/owner/beds/${bedId}/release-hold`, {
+        method: 'POST',
+        body: { adjustHostRent: adjustHostRent !== '' ? Number(adjustHostRent) : undefined },
+      });
+      notifyAndRefresh(`Bed ${dossier?.bed?.label} is now vacant and open for booking ✓`, res.dossier);
+    } catch (err) {
+      setMsg({ text: err.message, bad: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleHoldRemaining = async () => {
+    setBusy(true);
+    setMsg({ text: '', bad: false });
+    try {
+      const res = await api(`/owner/beds/${bedId}/hold-remaining`, {
+        method: 'POST',
+        body: { newRent: holdNewRent !== '' ? Number(holdNewRent) : undefined },
+      });
+      notifyAndRefresh(`Full room held under ${dossier?.currentAllocation?.name} ✓`, res.dossier);
     } catch (err) {
       setMsg({ text: err.message, bad: true });
     } finally {
@@ -510,12 +550,17 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
   const block = dossier?.block;
   const property = dossier?.property;
   const cur = dossier?.currentAllocation;
+  const heldBy = dossier?.heldBy;
+  const roomBeds = dossier?.roomBeds || [];
+  const otherVacantCount = dossier?.otherVacantCount || 0;
   const allocations = dossier?.allocations || [];
   const stats = dossier?.stats || {};
   const selectedDocAlloc = allocations.find((a) => String(a.id) === String(selectedDocAllocId)) || cur || allocations[0] || null;
 
-  const bedStatusKey = cur?.status === 'invited' ? 'invited' : bed?.status || 'vacant';
-  const statusBadge = STATUS_BADGE[bedStatusKey] || STATUS_BADGE.vacant;
+  const bedStatusKey = cur?.status === 'invited' ? 'invited' : heldBy ? 'occupied' : bed?.status || 'vacant';
+  const statusBadge = heldBy
+    ? { label: `Held · Full Room (${heldBy.name})`, cls: 'bg-primary-soft text-primary' }
+    : (STATUS_BADGE[bedStatusKey] || STATUS_BADGE.vacant);
 
   // Gather all system receipts & settlements across allocations on this bed
   const allReceipts = [];
@@ -621,7 +666,7 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
               <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-surface-2 border border-line">
                 {[
                   ['overview', 'dashboard', 'Overview'],
-                  ['allocate', 'person_add', cur ? 'Occupant & Rent' : 'Allocate Bed'],
+                  ['allocate', 'person_add', cur ? 'Occupant & Rent' : heldBy ? 'Add Roommate' : 'Allocate Bed'],
                   ['history', 'history', `History (${allocations.length})`],
                   ['documents', 'folder_open', `Docs (${stats.totalDocuments || 0})`],
                 ].map(([k, icon, label]) => (
@@ -796,6 +841,54 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
                         </button>
                       </div>
                     </div>
+                  ) : heldBy ? (
+                    <div className="rounded-2xl border border-primary/30 bg-primary-soft/20 p-5 flex flex-col gap-3">
+                      <div>
+                        <h3 className="font-title text-base font-bold text-ink">
+                          Held for {heldBy.name}&apos;s Full-Room Stay
+                        </h3>
+                        <p className="text-xs text-ink-2 mt-0.5">
+                          No duplicate profile was created for {bed.label}. You can assign a roommate here anytime or release this bed back to vacant.
+                        </p>
+                      </div>
+                      <label className="flex flex-col gap-1 max-w-xs print:hidden">
+                        <span className="font-label text-[11px] font-semibold text-ink-2">
+                          Adjust {heldBy.name}&apos;s rent when adding roommate / releasing (₹/mo)
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder={`Keep current (${inr(heldBy.rent)})`}
+                          value={adjustHostRent}
+                          onChange={(e) => setAdjustHostRent(e.target.value)}
+                          className="px-3 py-1.5 rounded-xl bg-surface border border-line text-xs font-bold text-ink tabular-nums focus:border-primary focus:outline-none"
+                        />
+                      </label>
+                      <div className="flex items-center gap-2 flex-wrap print:hidden">
+                        <button
+                          type="button"
+                          onClick={() => { setAllocMode('active'); setTab('allocate'); }}
+                          className="px-4 py-2 rounded-full bg-primary text-on-primary text-xs font-bold shadow-sm hover:opacity-95"
+                        >
+                          + Assign Roommate to {bed.label}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setAllocMode('invited'); setTab('allocate'); }}
+                          className="px-4 py-2 rounded-full bg-surface border border-line text-ink text-xs font-semibold hover:bg-surface-2"
+                        >
+                          ⚡ Spot Allot Roommate
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleReleaseHold}
+                          className="px-4 py-2 rounded-full bg-surface border border-line text-ink-2 text-xs font-semibold hover:text-ink disabled:opacity-50"
+                        >
+                          Release Bed (Make Vacant)
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <div className="rounded-2xl border border-success/30 bg-success-soft/25 p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
                       <div>
@@ -820,6 +913,70 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
                           ⚡ Spot Allot
                         </button>
                       </div>
+                    </div>
+                  )}
+
+                  {/* Room Sharing Status (for multi-bed rooms when an occupant exists) */}
+                  {cur && roomBeds.length > 1 && (
+                    <div className="bg-surface border border-line rounded-2xl p-4 flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <span className="font-title text-sm font-bold text-ink">
+                          Room {room?.number} Sharing Arrangement
+                        </span>
+                        <span className="text-[11px] font-semibold text-ink-2">
+                          {roomBeds.some((rb) => rb.heldBy === String(cur.id))
+                            ? 'Independent Full-Room Stay'
+                            : `${roomBeds.length}-Sharing`}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {roomBeds.map((rb) => (
+                          <span
+                            key={rb.id}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                              rb.isCurrentBed
+                                ? 'bg-primary text-on-primary border-primary'
+                                : rb.isRoomHold
+                                ? 'bg-primary-soft/50 text-primary border-primary/30'
+                                : rb.status === 'vacant'
+                                ? 'bg-success-soft text-on-success-soft border-success/30'
+                                : 'bg-surface-2 text-ink border-line'
+                            }`}
+                          >
+                            {rb.label}:{' '}
+                            {rb.isCurrentBed
+                              ? `${cur.name} (This bed)`
+                              : rb.isRoomHold
+                              ? `Held for ${rb.heldByName || 'Full Room'}`
+                              : rb.status === 'vacant'
+                              ? 'Vacant'
+                              : rb.tenantName || 'Occupied'}
+                          </span>
+                        ))}
+                      </div>
+                      {otherVacantCount > 0 && (
+                        <div className="pt-2 border-t border-line flex items-center justify-between gap-2 flex-wrap print:hidden">
+                          <div className="flex items-center gap-2 text-xs text-ink-2">
+                            <span>Want {cur.name} to occupy the complete room solo?</span>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="Full room rent ₹"
+                              value={holdNewRent}
+                              onChange={(e) => setHoldNewRent(e.target.value)}
+                              className="w-28 px-2.5 py-1 rounded-lg bg-surface border border-line text-xs font-bold text-ink tabular-nums"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={handleHoldRemaining}
+                            className="px-3.5 py-1.5 rounded-full bg-primary-soft text-primary text-xs font-bold hover:opacity-90 disabled:opacity-50"
+                          >
+                            Hold Remaining {otherVacantCount} Bed(s)
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -956,6 +1113,58 @@ export function BedDetailModal({ bedId, isOpen, onClose, onUpdated }) {
                           />
                         </label>
                       </div>
+
+                      {heldBy && (
+                        <div className="p-3.5 rounded-2xl bg-primary-soft/30 border border-primary/30 flex flex-col gap-2">
+                          <div className="text-xs font-bold text-primary">
+                            Adding Roommate to share Room {room?.number} with {heldBy.name}
+                          </div>
+                          <p className="text-[11px] text-ink-2">
+                            {heldBy.name} currently holds this bed as part of an independent room stay (rent {inr(heldBy.rent)}/mo).
+                          </p>
+                          <label className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                            <span className="text-xs font-semibold text-ink">
+                              Update {heldBy.name}&apos;s monthly rent to (₹):
+                            </span>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="Leave blank to keep current"
+                              value={adjustHostRent}
+                              onChange={(e) => setAdjustHostRent(e.target.value)}
+                              className="w-36 px-3 py-1.5 rounded-xl bg-surface border border-line text-xs font-bold text-ink tabular-nums focus:border-primary focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {!heldBy && otherVacantCount > 0 && (
+                        <label className="p-3.5 rounded-2xl bg-surface-2 border border-line flex items-start gap-2.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={occupyFullRoom}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setOccupyFullRoom(checked);
+                              setAllocForm((prev) => ({
+                                ...prev,
+                                rent: checked
+                                  ? (dossier?.roomSuggestedFullRent || prev.rent)
+                                  : (bed.rent || prev.rent),
+                              }));
+                            }}
+                            className="mt-0.5 w-4 h-4 accent-primary"
+                          />
+                          <div className="flex flex-col gap-0.5 text-xs">
+                            <span className="font-bold text-ink">
+                              Book complete Room {room?.number} independently (hold {otherVacantCount} other vacant bed{otherVacantCount > 1 ? 's' : ''})
+                            </span>
+                            <span className="text-[11px] text-ink-2">
+                              Locks the remaining bed(s) under this tenant without duplicating their profile. You can assign a roommate later anytime.
+                            </span>
+                          </div>
+                        </label>
+                      )}
 
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                         <label className="flex flex-col gap-1">
