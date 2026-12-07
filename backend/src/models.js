@@ -75,12 +75,28 @@ const roomSchema = new Schema({
 roomSchema.index({ block: 1, number: 1 }, { unique: true });
 export const Room = mongoose.model('Room', roomSchema);
 
+const docAttachmentSchema = new Schema({
+  title: { type: String, required: true, trim: true },
+  category: {
+    type: String,
+    enum: ['agreement', 'id_proof', 'police_verification', 'receipt', 'inventory', 'other'],
+    default: 'other',
+  },
+  file: { type: String, required: true },
+  notes: { type: String, default: '' },
+  uploadedBy: ref('User'),
+  createdAt: { type: Date, default: Date.now },
+});
+
 export const Bed = mongoose.model('Bed', new Schema({
   room: { ...ref('Room'), required: true },
   label: { type: String, required: true },
   rent: { type: Number, default: 7500 },
+  deposit: Number,
   status: { type: String, enum: ['vacant', 'occupied', 'notice'], default: 'vacant' },
   vacantSince: Date,
+  notes: { type: String, default: '' },
+  documents: [docAttachmentSchema],
 }));
 
 export const Tenant = mongoose.model('Tenant', new Schema({
@@ -99,6 +115,7 @@ export const Tenant = mongoose.model('Tenant', new Schema({
   aadhaarNumber: String,
   permanentAddress: String,
   collegeOrOffice: String,
+  notes: { type: String, default: '' },
   parent: {
     fatherName: String,
     fatherPhone: String,
@@ -122,6 +139,7 @@ export const Tenant = mongoose.model('Tenant', new Schema({
     agreement: String,
     policeVerification: { type: String, enum: ['pending', 'submitted', 'done'], default: 'pending' },
   },
+  documents: [docAttachmentSchema],
 }, { timestamps: true }));
 
 const paymentSchema = new Schema({

@@ -1456,7 +1456,7 @@ function ManagerActivityModal({ manager, isOpen, onClose }) {
 // =============================================================================
 // SUB-COMPONENT: AddPropertyModal (Inline Manager Allotment)
 // =============================================================================
-function AddPropertyModal({ managers = [], isOpen, onClose, onSuccess }) {
+export function AddPropertyModal({ managers = [], isOpen, onClose, onSuccess }) {
   if (!isOpen) return null;
 
   const [name, setName] = useState('');
@@ -1490,7 +1490,7 @@ function AddPropertyModal({ managers = [], isOpen, onClose, onSuccess }) {
       };
 
       const res = await api('/owner/properties', { method: 'POST', body: payload });
-      onSuccess(`PG Property "${res.property.name}" created successfully ✓`);
+      onSuccess(`PG Property "${res.property.name}" created successfully ✓`, res);
       onClose();
     } catch (err) {
       setError(err.message || 'Failed to create property');

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { ErrorBox, FilePick, Loading, SecureImg, Stat, fmtDate, fmtTime, inr, monthName, thisMonth, useLoad } from '../components.jsx';
+import { useAuth } from '../App.jsx';
+import { BedDetailModal } from '../components/BedDetailModal.jsx';
 
 // ---- Meter reading ----
 export function Meter() {
@@ -193,12 +195,14 @@ export function Complaints() {
 const blank = { name: '', phone: '', bedId: '', rent: '', foodCharge: '', deposit: '', docs: { idProof: '', photo: '', agreement: '', policeVerification: 'pending' } };
 
 export function Tenants() {
+  const { user } = useAuth();
   const { data, error, reload } = useLoad(() => api('/manager/tenants'));
   const beds = useLoad(() => api('/manager/beds/vacant'));
   const [adding, setAdding] = useState(false);
   const [f, setF] = useState(blank);
   const [msg, setMsg] = useState({ text: '' });
   const [busy, setBusy] = useState(false);
+  const [detailBedId, setDetailBedId] = useState(null);
 
   // Modals state - must be at the top of the hook hierarchy
   const [payModalTenant, setPayModalTenant] = useState(null);
@@ -553,6 +557,17 @@ export function Tenants() {
                       <span>Collect Rent</span>
                     </button>
 
+                    {user?.role === 'malik' && t.bed?._id && (
+                      <button
+                        type="button"
+                        onClick={() => setDetailBedId(t.bed._id)}
+                        className="px-3 py-1.5 rounded-full bg-surface border border-line text-ink font-label text-xs font-semibold hover:bg-surface-2 transition-colors inline-flex items-center gap-1"
+                      >
+                        <span className="material-symbols-outlined text-[16px]">folder_shared</span>
+                        <span>Bed, History & Docs</span>
+                      </button>
+                    )}
+
                     {!isOnNotice ? (
                       <button
                         type="button"
@@ -875,6 +890,16 @@ export function Tenants() {
         <SettlementVoucherModal
           data={settlementSlip}
           onClose={() => setSettlementSlip(null)}
+        />
+      )}
+
+      {/* Owner Per-Bed Dossier, History & Documents Modal */}
+      {detailBedId && (
+        <BedDetailModal
+          bedId={detailBedId}
+          isOpen={!!detailBedId}
+          onClose={() => setDetailBedId(null)}
+          onUpdated={() => { reload(); beds.reload(); }}
         />
       )}
     </div>

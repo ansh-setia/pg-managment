@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { ErrorBox, Loading, fmtDate, inr, monthName, thisMonth, useLoad } from '../components.jsx';
 import { OfflinePaymentModal, ReceiptVoucherModal } from './Manager.jsx';
+import { BedDetailModal } from '../components/BedDetailModal.jsx';
+import { AddPropertyModal } from './Managers.jsx';
 
 export function Hisaab() {
   const [month, setMonth] = useState(thisMonth());
@@ -225,9 +227,10 @@ function getSampleRoom(prefix, floor, idx) {
   return `${p}${floor}${pad}`;
 }
 
-export function BulkBlockModal({ isOpen, onClose, onSuccess, sharingDefaults = [] }) {
+export function BulkBlockModal({ isOpen, onClose, onSuccess, sharingDefaults = [], properties = [], defaultPropertyId = '' }) {
   if (!isOpen) return null;
 
+  const [propertyId, setPropertyId] = useState(defaultPropertyId && defaultPropertyId !== 'all' ? defaultPropertyId : (properties[0]?.id || ''));
   const [blockName, setBlockName] = useState('');
   const [prefix, setPrefix] = useState('');
   const [prefixEdited, setPrefixEdited] = useState(false);
@@ -338,6 +341,7 @@ export function BulkBlockModal({ isOpen, onClose, onSuccess, sharingDefaults = [
       const res = await api('/owner/blocks/bulk', {
         method: 'POST',
         body: {
+          propertyId: propertyId || undefined,
           name: blockName.trim(),
           prefix: (prefix || 'A').trim().toUpperCase(),
           defaultBeds: Number(defaultBeds),
@@ -395,6 +399,23 @@ export function BulkBlockModal({ isOpen, onClose, onSuccess, sharingDefaults = [
             </span>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {properties.length > 0 && (
+                <label className="flex flex-col gap-1.5 sm:col-span-2">
+                  <span className="font-label text-xs font-semibold text-ink-2">
+                    PG / Property
+                  </span>
+                  <select
+                    value={propertyId}
+                    onChange={(e) => setPropertyId(e.target.value)}
+                    className="px-3.5 py-2.5 rounded-xl bg-surface border border-line text-ink font-semibold text-sm focus:border-primary focus:ring-1 focus:ring-primary focus:outline-none"
+                  >
+                    {properties.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}{p.city ? ` (${p.city})` : ''}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
               <label className="flex flex-col gap-1.5">
                 <span className="font-label text-xs font-semibold text-ink-2">
                   Block Name <b className="text-danger">*</b>
@@ -638,7 +659,7 @@ export function BulkBlockModal({ isOpen, onClose, onSuccess, sharingDefaults = [
   );
 }
 
-export function EditRoomModal({ room, blocks = [], isOpen, onClose, onSuccess }) {
+export function EditRoomModal({ room, blocks = [], isOpen, onClose, onSuccess, onInspectBed }) {
   if (!isOpen || !room) return null;
 
   const [roomNumber, setRoomNumber] = useState(room.number || '');
@@ -943,8 +964,19 @@ export function EditRoomModal({ room, blocks = [], isOpen, onClose, onSuccess })
                       <span className="text-[11px] text-ink-2">/mo</span>
                     </div>
 
-                    {/* Bed Delete / Lock Action */}
-                    <div>
+                    {/* Bed Actions: Inspect Dossier + Delete / Lock */}
+                    <div className="flex items-center gap-1.5">
+                      {!b.isNew && onInspectBed && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectBed(b.id)}
+                          className="px-2.5 py-1 rounded-full bg-primary-soft text-primary text-[11px] font-bold hover:opacity-90 inline-flex items-center gap-1"
+                          title="Allocation, History, Rent & Documents"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">folder_shared</span>
+                          <span>Details & Docs</span>
+                        </button>
+                      )}
                       {isVacant ? (
                         <button
                           type="button"
@@ -1010,12 +1042,16 @@ export function Beds() {
   const [tab, setTab] = useState('hierarchy'); // 'hierarchy' | 'grid' | 'new'
   const bedsData = useLoad(() => api('/owner/beds'));
   const hierarchyData = useLoad(() => api('/owner/hierarchy'));
+  const managersData = useLoad(() => api('/owner/managers'));
   const [pick, setPick] = useState(null);
+  const [propertyFilter, setPropertyFilter] = useState('all');
   const [blockFilter, setBlockFilter] = useState('all');
   const [msg, setMsg] = useState({ text: '' });
   const [busy, setBusy] = useState(false);
   const [addBlockOpen, setAddBlockOpen] = useState(false);
+  const [addPropertyOpen, setAddPropertyOpen] = useState(false);
   const [editingRoom, setEditingRoom] = useState(null);
+  const [detailBedId, setDetailBedId] = useState(null);
 
   // New room form state
   const [newRoom, setNewRoom] = useState({
@@ -1031,6 +1067,7 @@ export function Beds() {
   const reloadAll = () => {
     bedsData.reload();
     hierarchyData.reload();
+    managersData.reload();
   };
 
   const link = `${window.location.origin}/vacancy`;
@@ -1046,8 +1083,25 @@ export function Beds() {
   if (bedsData.error || hierarchyData.error) return <ErrorBox text={bedsData.error || hierarchyData.error} />;
   if (!bedsData.data || !hierarchyData.data) return <Loading />;
 
-  const { items, counts, vacantRent } = bedsData.data;
-  const { blocks, rooms, sharingDefaults } = hierarchyData.data;
+  const { items } = bedsData.data;
+  const { properties = [], blocks, rooms, sharingDefaults } = hierarchyData.data;
+
+  const propBlocks = propertyFilter === 'all'
+    ? blocks
+    : blocks.filter((b) => String(b.propertyId) === String(propertyFilter));
+  const propRooms = propertyFilter === 'all'
+    ? rooms
+    : rooms.filter((r) => String(r.propertyId) === String(propertyFilter));
+  const propBeds = propertyFilter === 'all'
+    ? items
+    : items.filter((b) => String(b.propertyId) === String(propertyFilter));
+
+  const counts = {
+    occupied: propBeds.filter((b) => b.status === 'occupied').length,
+    vacant: propBeds.filter((b) => b.status === 'vacant').length,
+    notice: propBeds.filter((b) => b.status === 'notice').length,
+  };
+  const vacantRent = propBeds.filter((b) => b.status === 'vacant').reduce((s, b) => s + b.rent, 0);
 
   const handleSharingChange = (val) => {
     const st = Number(val);
@@ -1063,15 +1117,17 @@ export function Beds() {
     e.preventDefault();
     setBusy(true); setMsg({ text: '' });
     try {
+      const targetPropId = propertyFilter !== 'all' ? propertyFilter : (properties[0]?.id || undefined);
       let bId = newRoom.blockId;
       if (newRoom.blockId === 'NEW') {
         if (!newRoom.newBlockName.trim()) throw new Error('Please enter new block name');
-        const blk = await api('/owner/blocks', { method: 'POST', body: { name: newRoom.newBlockName.trim() } });
+        const blk = await api('/owner/blocks', { method: 'POST', body: { name: newRoom.newBlockName.trim(), propertyId: targetPropId } });
         bId = blk.id || blk._id;
       }
       await api('/owner/rooms', {
         method: 'POST',
         body: {
+          propertyId: targetPropId,
           blockId: bId || undefined,
           floor: Number(newRoom.floor),
           number: newRoom.number.trim(),
@@ -1102,26 +1158,67 @@ export function Beds() {
     }
   };
 
-  const filteredRooms = rooms.filter((r) => blockFilter === 'all' || String(r.blockId) === blockFilter || r.blockName === blockFilter);
-  const filteredBeds = items.filter((b) => blockFilter === 'all' || b.block === blockFilter);
-  const info = pick && items.find((b) => b.id === pick);
+  const filteredRooms = propRooms.filter((r) => blockFilter === 'all' || String(r.blockId) === blockFilter || r.blockName === blockFilter);
+  const filteredBeds = propBeds.filter((b) => blockFilter === 'all' || b.block === blockFilter);
+  const info = pick && propBeds.find((b) => b.id === pick);
 
   return (
     <div className="flex flex-col gap-5">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex flex-col gap-0.5">
           <h1 className="font-headline text-2xl font-bold text-ink">Rooms & Beds Setup</h1>
-          <p className="font-body text-sm text-ink-2">Hierarchy · Sharing types · Bed availability</p>
+          <p className="font-body text-sm text-ink-2">Properties · Blocks · Per-Bed Allocation, History, Rent & Docs</p>
         </div>
-        <button
-          type="button"
-          onClick={() => setAddBlockOpen(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full bg-primary text-on-primary font-label text-xs font-bold shadow-sm hover:opacity-95 transition-opacity shrink-0"
-        >
-          <span className="material-symbols-outlined text-[18px]">domain_add</span>
-          <span>+ Add Block</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAddPropertyOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-surface border border-line text-ink font-label text-xs font-semibold hover:bg-surface-2 transition-colors"
+          >
+            <span className="material-symbols-outlined text-[16px]">apartment</span>
+            <span>+ New PG</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAddBlockOpen(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full bg-primary text-on-primary font-label text-xs font-bold shadow-sm hover:opacity-95 transition-opacity"
+          >
+            <span className="material-symbols-outlined text-[18px]">domain_add</span>
+            <span>+ Add Block</span>
+          </button>
+        </div>
       </div>
+
+      {/* PG Property Switcher Chips */}
+      {properties.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => { setPropertyFilter('all'); setBlockFilter('all'); }}
+            className={`px-3.5 py-1.5 rounded-full font-label text-xs font-bold shrink-0 transition-all ${
+              propertyFilter === 'all'
+                ? 'bg-ink text-surface shadow-sm'
+                : 'bg-surface border border-line text-ink-2 hover:text-ink'
+            }`}
+          >
+            All PGs ({properties.length})
+          </button>
+          {properties.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => { setPropertyFilter(String(p.id)); setBlockFilter('all'); }}
+              className={`px-3.5 py-1.5 rounded-full font-label text-xs font-semibold shrink-0 inline-flex items-center gap-1.5 transition-all ${
+                String(propertyFilter) === String(p.id)
+                  ? 'bg-primary text-on-primary shadow-sm'
+                  : 'bg-surface border border-line text-ink-2 hover:text-ink'
+              }`}
+            >
+              <span>🏢 {p.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Stat Tiles */}
       <div className="grid grid-cols-3 gap-3 items-stretch">
@@ -1182,7 +1279,7 @@ export function Beds() {
       {/* Block Filter Chips */}
       {tab !== 'new' && (
         <div className="flex flex-wrap items-center gap-2">
-          {blocks.length > 1 && (
+          {propBlocks.length > 1 && (
             <>
               <button
                 type="button"
@@ -1195,13 +1292,13 @@ export function Beds() {
               >
                 All Blocks
               </button>
-              {blocks.map((blk) => (
+              {propBlocks.map((blk) => (
                 <button
                   key={blk.id}
                   type="button"
-                  onClick={() => setBlockFilter(blk.name)}
+                  onClick={() => setBlockFilter(String(blk.id))}
                   className={`px-3.5 py-1.5 rounded-full font-label text-xs font-semibold transition-all ${
-                    blockFilter === blk.name
+                    blockFilter === String(blk.id)
                       ? 'bg-primary text-on-primary'
                       : 'bg-surface border border-line text-ink-2 hover:text-ink'
                   }`}
@@ -1229,8 +1326,8 @@ export function Beds() {
             <div className="bg-surface border border-line rounded-2xl p-8 text-center flex flex-col items-center gap-3">
               <span className="material-symbols-outlined text-ink-2 text-[44px]">domain_disabled</span>
               <div>
-                <p className="font-bold text-ink text-sm">No rooms or blocks created yet</p>
-                <p className="text-xs text-ink-2 mt-0.5">Use bulk block creation to generate an entire building in one click.</p>
+                <p className="font-bold text-ink text-sm">No rooms or blocks created yet{propertyFilter !== 'all' ? ' in this PG' : ''}</p>
+                <p className="text-xs text-ink-2 mt-0.5">Use bulk block creation or + New Room to generate rooms & beds and enter per-bed details.</p>
               </div>
               <button
                 type="button"
@@ -1243,8 +1340,8 @@ export function Beds() {
             </div>
           )}
 
-          {blocks
-            .filter((blk) => blockFilter === 'all' || blk.name === blockFilter)
+          {propBlocks
+            .filter((blk) => blockFilter === 'all' || String(blk.id) === blockFilter || blk.name === blockFilter)
             .map((blk) => {
               const blkRooms = filteredRooms.filter((r) => String(r.blockId) === String(blk.id) || r.blockName === blk.name);
               if (!blkRooms.length) return null;
@@ -1256,7 +1353,9 @@ export function Beds() {
                   <div className="bg-surface-2 px-5 py-3.5 border-b border-line flex items-center justify-between">
                     <div>
                       <strong className="font-title text-sm font-bold text-ink">🏢 {blk.name}</strong>
-                      <span className="block text-xs text-ink-2">{blk.description || 'Building Wing'}</span>
+                      <span className="block text-xs text-ink-2">
+                        {blk.propertyName ? `${blk.propertyName} · ` : ''}{blk.description || 'Building Wing'}
+                      </span>
                     </div>
                     <span className="px-2.5 py-1 rounded-full bg-primary-soft text-primary text-xs font-bold">
                       {blkRooms.reduce((s, r) => s + r.totalBeds, 0)} Beds
@@ -1312,8 +1411,8 @@ export function Beds() {
                                   <button
                                     key={b.id}
                                     type="button"
-                                    onClick={() => setEditingRoom(rm)}
-                                    title={b.notice ? `Notice: ${fmtDate(b.notice.vacatingDate)} (${b.notice.reason || 'Notice'}) - Click to edit` : 'Click to edit room & beds'}
+                                    onClick={() => setDetailBedId(b.id)}
+                                    title={b.notice ? `Notice: ${fmtDate(b.notice.vacatingDate)} (${b.notice.reason || 'Notice'}) - Click for Bed Details, History & Docs` : 'Click for Bed Details, Allocation, History, Rent & Documents'}
                                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all hover:scale-[1.02] cursor-pointer text-left ${
                                       b.status === 'vacant'
                                         ? 'bg-success-soft text-on-success-soft border-success/30 hover:border-success'
@@ -1327,10 +1426,15 @@ export function Beds() {
                                       {b.status === 'vacant'
                                         ? `${inr(b.rent)}`
                                         : b.status === 'notice'
-                                        ? `${b.tenant} (Notice: ${b.notice?.vacatingDate ? fmtDate(b.notice.vacatingDate) : 'Soon'})`
-                                        : b.tenant}
+                                        ? `${b.tenant} · ${inr(b.tenantRent || b.rent)} (Notice: ${b.notice?.vacatingDate ? fmtDate(b.notice.vacatingDate) : 'Soon'})`
+                                        : `${b.tenant || 'Occupied'}${b.tenantStatus === 'invited' ? ' ⚡' : ''} · ${inr(b.tenantRent || b.rent)}`}
                                     </span>
-                                    <span className="material-symbols-outlined text-[12px] opacity-50">edit</span>
+                                    {(b.historyCount > 0 || b.docsCount > 0) && (
+                                      <span className="text-[10px] px-1 rounded bg-surface/70 text-ink-2 font-bold tabular-nums">
+                                        {b.historyCount > 0 ? `${b.historyCount}H` : ''}{b.docsCount > 0 ? `·${b.docsCount}D` : ''}
+                                      </span>
+                                    )}
+                                    <span className="material-symbols-outlined text-[13px] opacity-60">open_in_new</span>
                                   </button>
                                 ))}
                               </div>
@@ -1368,13 +1472,25 @@ export function Beds() {
           </div>
 
           {info && (
-            <div className="bg-surface border border-line rounded-xl p-4 shadow-sm text-sm">
-              <b className="text-primary font-bold">{info.label}</b> ({info.block} · Floor {info.floor} · {info.sharingType}-Sharing):{' '}
-              {info.status === 'vacant'
-                ? `Vacant · ${info.daysVacant} days · ${inr(info.rent)}/mo`
-                : info.status === 'notice'
-                ? `On Notice · ${info.tenant}`
-                : `Occupied · ${info.tenant}`}
+            <div className="bg-surface border border-line rounded-xl p-4 shadow-sm text-sm flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <b className="text-primary font-bold">{info.label}</b> ({info.block} · Floor {info.floor} · {info.sharingType}-Sharing):{' '}
+                {info.status === 'vacant'
+                  ? `Vacant · ${info.daysVacant} days · ${inr(info.rent)}/mo`
+                  : info.status === 'notice'
+                  ? `On Notice · ${info.tenant}`
+                  : `Occupied · ${info.tenant || 'Tenant'}`}
+                <span className="block text-xs text-ink-2 mt-0.5">
+                  History: {info.historyCount || 0} stay(s) · Documents: {info.docsCount || 0} file(s)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailBedId(info.id)}
+                className="px-4 py-2 rounded-full bg-primary text-on-primary text-xs font-bold shadow-sm hover:opacity-95 shrink-0"
+              >
+                Open Bed Dossier & Docs
+              </button>
             </div>
           )}
 
@@ -1417,8 +1533,8 @@ export function Beds() {
               className="w-full px-3.5 py-2.5 rounded-xl bg-surface border border-line text-ink font-body text-sm focus:border-primary focus:ring-1 focus:ring-primary focus:outline-none"
             >
               <option value="">Select Block (Default: Main)</option>
-              {blocks.map((b) => (
-                <option key={b.id} value={b.id}>{b.name}</option>
+              {propBlocks.map((b) => (
+                <option key={b.id} value={b.id}>{b.name}{b.propertyName ? ` (${b.propertyName})` : ''}</option>
               ))}
               <option value="NEW">➕ Add New Block...</option>
             </select>
@@ -1525,17 +1641,44 @@ export function Beds() {
           reloadAll();
         }}
         sharingDefaults={sharingDefaults}
+        properties={properties}
+        defaultPropertyId={propertyFilter}
+      />
+
+      <AddPropertyModal
+        isOpen={addPropertyOpen}
+        managers={managersData.data?.managers || []}
+        onClose={() => setAddPropertyOpen(false)}
+        onSuccess={(text, res) => {
+          setMsg({ text });
+          if (res?.property?._id) {
+            setPropertyFilter(String(res.property._id));
+            setBlockFilter('all');
+          }
+          reloadAll();
+        }}
       />
 
       <EditRoomModal
         room={editingRoom}
-        blocks={blocks}
+        blocks={propBlocks}
         isOpen={!!editingRoom}
         onClose={() => setEditingRoom(null)}
+        onInspectBed={(bedId) => {
+          setEditingRoom(null);
+          setDetailBedId(bedId);
+        }}
         onSuccess={(m) => {
           setMsg({ text: m });
           reloadAll();
         }}
+      />
+
+      <BedDetailModal
+        bedId={detailBedId}
+        isOpen={!!detailBedId}
+        onClose={() => setDetailBedId(null)}
+        onUpdated={reloadAll}
       />
     </div>
   );

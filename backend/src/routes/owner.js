@@ -1,9 +1,12 @@
 import { Router } from 'express';
-import { Block, Room, Bed, Tenant, Payment, Setting, Property } from '../models.js';
-import { ensureDues, getSettings } from '../billing.js';
+import crypto from 'crypto';
+import { Block, Room, Bed, Tenant, User, Payment, Settlement, Leave, Setting, Property } from '../models.js';
+import { ensureDues, getSettings, receiptNo, recordPaymentTransaction, settlementNo } from '../billing.js';
 import { sendWhatsApp } from '../notify.js';
-import { ensureDefaultWorkspaceAndProperties } from '../workspace.js';
-import { HttpError, daysLate, daysSince, isMonth, monthStr, wrap } from '../util.js';
+import { ensureDefaultWorkspaceAndProperties, logActivity } from '../workspace.js';
+import { HttpError, daysLate, daysSince, isMonth, monthStr, normPhone, wrap } from '../util.js';
+
+const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const r = Router(); // role: malik only
 
@@ -94,11 +97,12 @@ r.get('/blocks', wrap(async (_req, res) => {
 r.post('/blocks', wrap(async (req, res) => {
   const name = String(req.body.name || '').trim();
   if (!name) throw new HttpError(400, 'Block name is required');
-  const existing = await Block.findOne({ name: new RegExp(`^${name}$`, 'i') });
-  if (existing) throw new HttpError(409, 'A block with this name already exists');
 
   const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
   const targetPropId = req.body.propertyId || wsData?.properties[0]?._id;
+
+  const existing = await Block.findOne({ property: targetPropId, name: new RegExp(`^${escapeRegex(name)}$`, 'i') });
+  if (existing) throw new HttpError(409, 'A block with this name already exists in this property');
 
   const block = await Block.create({
     property: targetPropId,
@@ -139,9 +143,12 @@ r.post('/blocks/bulk', wrap(async (req, res) => {
     }
   }
 
-  // Check unique block name
-  const existingBlock = await Block.findOne({ name: new RegExp(`^${blockName}$`, 'i') });
-  if (existingBlock) throw new HttpError(409, `A block named "${blockName}" already exists`);
+  const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
+  const targetPropId = req.body.propertyId || wsData?.properties[0]?._id;
+
+  // Check unique block name within property
+  const existingBlock = await Block.findOne({ property: targetPropId, name: new RegExp(`^${escapeRegex(blockName)}$`, 'i') });
+  if (existingBlock) throw new HttpError(409, `A block named "${blockName}" already exists in this property`);
 
   // Compute prefix
   let cleanPrefix = String(prefix || '').trim();
@@ -178,16 +185,12 @@ r.post('/blocks/bulk', wrap(async (req, res) => {
     throw new HttpError(400, 'Generated room numbers contain duplicates. Check floor numbers.');
   }
 
-  // Check collisions in database
-  const conflicts = await Room.find({ number: { $in: roomNumbers } }).populate('block');
+  // Check collisions in database within the target property
+  const conflicts = await Room.find({ property: targetPropId, number: { $in: roomNumbers } }).populate('block');
   if (conflicts.length > 0) {
     const sample = conflicts.slice(0, 3).map((c) => `Room ${c.number} (${c.block?.name || 'existing block'})`).join(', ');
-    throw new HttpError(409, `Room numbers already exist in PG: ${sample}. Please choose a different block name or prefix.`);
+    throw new HttpError(409, `Room numbers already exist in this PG: ${sample}. Please choose a different block name or prefix.`);
   }
-
-  // Atomic creation with rollback guarantee
-  const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
-  const targetPropId = req.body.propertyId || wsData?.properties[0]?._id;
 
   const block = await Block.create({
     property: targetPropId,
@@ -251,47 +254,91 @@ r.delete('/blocks/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-r.get('/hierarchy', wrap(async (_req, res) => {
-  let [blocks, rooms, beds, tenants, settings] = await Promise.all([
-    Block.find().sort({ name: 1 }),
-    Room.find().populate('block').sort({ floor: 1, number: 1 }),
+r.get('/hierarchy', wrap(async (req, res) => {
+  const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
+  const properties = await Property.find({ workspace: wsData?.workspace?._id, status: 'active' }).sort({ createdAt: 1 });
+  const defaultPropId = properties[0]?._id;
+
+  if (defaultPropId) {
+    await Promise.all([
+      Block.updateMany({ $or: [{ property: null }, { property: { $exists: false } }] }, { property: defaultPropId }),
+      Room.updateMany({ $or: [{ property: null }, { property: { $exists: false } }] }, { property: defaultPropId }),
+    ]);
+  }
+
+  const filterPropId = req.query.propertyId && req.query.propertyId !== 'all' ? req.query.propertyId : null;
+  const blockQuery = filterPropId ? { property: filterPropId } : {};
+  const roomQuery = filterPropId ? { property: filterPropId } : {};
+
+  let [blocks, rooms, beds, allTenants, settlements, settings] = await Promise.all([
+    Block.find(blockQuery).sort({ name: 1 }),
+    Room.find(roomQuery).populate('block').sort({ floor: 1, number: 1 }),
     Bed.find().sort({ label: 1 }),
-    Tenant.find({ status: { $in: ['active', 'notice'] } }),
+    Tenant.find().select('bed name phone status docs documents rent deposit joinedOn leftOn'),
+    Settlement.find().select('bed tenant settlementNo'),
     getSettings(),
   ]);
 
-  if (!blocks.length) {
-    const def = await Block.create({ name: 'Main Wing', description: 'Primary Building' });
+  if (!blocks.length && !filterPropId) {
+    const def = await Block.create({ property: defaultPropId, name: 'Main Wing', description: 'Primary Building' });
     blocks = [def];
-    await Room.updateMany({ block: null }, { block: def._id });
+    await Room.updateMany({ block: null }, { block: def._id, property: defaultPropId });
   }
 
-  const occMap = new Map(tenants.map((t) => [String(t.bed), {
-    id: t._id,
-    name: t.name,
-    phone: t.phone,
-    status: t.status,
-    notice: t.status === 'notice' ? t.notice : null,
-  }]));
+  const activeTenants = allTenants.filter((t) => ['invited', 'active', 'notice'].includes(t.status));
+  const occMap = new Map(activeTenants.map((t) => [String(t.bed), t]));
+
+  const historyCountMap = new Map();
+  const docsCountMap = new Map();
+  for (const t of allTenants) {
+    const bid = String(t.bed);
+    historyCountMap.set(bid, (historyCountMap.get(bid) || 0) + 1);
+    const tDocsCount =
+      (t.docs?.idProof ? 1 : 0) +
+      (t.docs?.photo ? 1 : 0) +
+      (t.docs?.agreement ? 1 : 0) +
+      (t.documents?.length || 0);
+    docsCountMap.set(bid, (docsCountMap.get(bid) || 0) + tDocsCount);
+  }
+  for (const s of settlements) {
+    const bid = String(s.bed);
+    if (bid) docsCountMap.set(bid, (docsCountMap.get(bid) || 0) + 1);
+  }
+
+  const propNameMap = new Map(properties.map((p) => [String(p._id), p.name]));
+
   const bedList = beds.map((b) => {
-    const occ = occMap.get(String(b._id));
+    const bid = String(b._id);
+    const occ = occMap.get(bid);
+    const bDocs = (b.documents?.length || 0) + (docsCountMap.get(bid) || 0);
     return {
       id: b._id,
       roomId: String(b.room),
       label: b.label,
       rent: b.rent,
+      deposit: b.deposit ?? null,
+      notes: b.notes || '',
       status: b.status,
       tenant: occ?.name || null,
-      tenantId: occ?.id || null,
-      notice: occ?.notice || null,
+      tenantId: occ?._id || null,
+      tenantPhone: occ?.phone || null,
+      tenantStatus: occ?.status || null,
+      tenantRent: occ?.rent ?? null,
+      tenantDeposit: occ?.deposit ?? null,
+      notice: occ?.status === 'notice' ? occ.notice : null,
       daysVacant: b.status === 'vacant' ? daysSince(b.vacantSince) : null,
+      historyCount: historyCountMap.get(bid) || 0,
+      docsCount: bDocs,
     };
   });
 
   const roomList = rooms.map((r) => {
     const roomBeds = bedList.filter((b) => b.roomId === String(r._id));
+    const propId = r.property || r.block?.property || defaultPropId || null;
     return {
       id: r._id,
+      propertyId: propId,
+      propertyName: propNameMap.get(String(propId)) || 'Main PG',
       number: r.number,
       floor: r.floor ?? 0,
       sharingType: r.sharingType || (roomBeds.length || 2),
@@ -304,33 +351,42 @@ r.get('/hierarchy', wrap(async (_req, res) => {
     };
   });
 
-  const wsData = await ensureDefaultWorkspaceAndProperties(_req.user);
-  const properties = await Property.find({ workspace: wsData?.workspace?._id, status: 'active' }).sort({ createdAt: 1 });
-
   res.json({
     properties: properties.map((p) => ({ id: p._id, name: p.name, address: p.address, city: p.city })),
-    blocks: blocks.map((blk) => ({ id: blk._id, name: blk.name, description: blk.description, propertyId: blk.property })),
+    blocks: blocks.map((blk) => ({
+      id: blk._id,
+      name: blk.name,
+      description: blk.description,
+      propertyId: blk.property || defaultPropId,
+      propertyName: propNameMap.get(String(blk.property || defaultPropId)) || 'Main PG',
+    })),
     rooms: roomList,
     sharingDefaults: settings.sharingDefaults || [],
   });
 }));
 
 r.post('/rooms', wrap(async (req, res) => {
-  let { blockId, floor, number, sharingType, rent, initialReading } = req.body;
+  let { blockId, propertyId, floor, number, sharingType, rent, initialReading } = req.body;
   number = String(number || '').trim();
   if (!number) throw new HttpError(400, 'Room number is required');
   floor = Number(floor ?? 0);
   sharingType = Number(sharingType || 2);
   if (sharingType < 1 || sharingType > 15) throw new HttpError(400, 'Sharing type must be between 1 and 15');
 
+  const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
+  const fallbackPropId = propertyId || wsData?.properties[0]?._id;
+
   let block;
   if (blockId) {
     block = await Block.findById(blockId);
     if (!block) throw new HttpError(404, 'Block not found');
   } else {
-    block = (await Block.findOne()) || (await Block.create({ name: 'Main Wing', description: 'Primary Building' }));
+    block =
+      (await Block.findOne({ property: fallbackPropId })) ||
+      (await Block.create({ property: fallbackPropId, name: 'Main Wing', description: 'Primary Building' }));
   }
 
+  const targetPropertyId = block.property || fallbackPropId;
   const exists = await Room.findOne({ block: block._id, number });
   if (exists) throw new HttpError(409, `Room ${number} already exists in this block`);
 
@@ -339,6 +395,7 @@ r.post('/rooms', wrap(async (req, res) => {
   const bedRent = Number(rent) || defaultTier?.rent || 7500;
 
   const room = await Room.create({
+    property: targetPropertyId,
     block: block._id,
     number,
     floor,
@@ -515,27 +572,623 @@ r.delete('/beds/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-r.get('/beds', wrap(async (_req, res) => {
-  const beds = await Bed.find().populate({ path: 'room', populate: { path: 'block' } }).sort({ label: 1 });
-  const occ = await Tenant.find({ status: { $in: ['active', 'notice'] } }, 'bed name');
-  const items = beds.map((b) => ({
-    id: b._id,
-    label: b.label,
-    room: b.room?.number,
-    floor: b.room?.floor ?? 0,
-    block: b.room?.block?.name || 'Main Wing',
-    sharingType: b.room?.sharingType || 2,
-    rent: b.rent,
-    status: b.status,
-    tenant: occ.find((t) => String(t.bed) === String(b._id))?.name,
-    daysVacant: b.status === 'vacant' ? daysSince(b.vacantSince) : null,
-  }));
+r.get('/beds', wrap(async (req, res) => {
+  const filterPropId = req.query.propertyId && req.query.propertyId !== 'all' ? String(req.query.propertyId) : null;
+  const [beds, allTenants] = await Promise.all([
+    Bed.find().populate({ path: 'room', populate: { path: 'block' } }).sort({ label: 1 }),
+    Tenant.find().select('bed name status docs documents'),
+  ]);
+  const occ = allTenants.filter((t) => ['invited', 'active', 'notice'].includes(t.status));
+  const filteredBeds = filterPropId
+    ? beds.filter((b) => String(b.room?.property || b.room?.block?.property || '') === filterPropId)
+    : beds;
+
+  const items = filteredBeds.map((b) => {
+    const bid = String(b._id);
+    const activeT = occ.find((t) => String(t.bed) === bid);
+    const bedTenants = allTenants.filter((t) => String(t.bed) === bid);
+    return {
+      id: b._id,
+      roomId: b.room?._id || null,
+      propertyId: b.room?.property || b.room?.block?.property || null,
+      blockId: b.room?.block?._id || null,
+      label: b.label,
+      room: b.room?.number,
+      floor: b.room?.floor ?? 0,
+      block: b.room?.block?.name || 'Main Wing',
+      sharingType: b.room?.sharingType || 2,
+      rent: b.rent,
+      deposit: b.deposit ?? null,
+      status: b.status,
+      tenant: activeT?.name || null,
+      tenantStatus: activeT?.status || null,
+      historyCount: bedTenants.length,
+      docsCount: (b.documents?.length || 0) + bedTenants.reduce((s, t) => s + (t.docs?.idProof ? 1 : 0) + (t.docs?.photo ? 1 : 0) + (t.docs?.agreement ? 1 : 0) + (t.documents?.length || 0), 0),
+      daysVacant: b.status === 'vacant' ? daysSince(b.vacantSince) : null,
+    };
+  });
   const vacant = items.filter((b) => b.status === 'vacant');
   res.json({
     items,
     counts: { occupied: items.filter((b) => b.status === 'occupied').length, vacant: vacant.length, notice: items.filter((b) => b.status === 'notice').length },
     vacantRent: vacant.reduce((s, b) => s + b.rent, 0),
   });
+}));
+
+// ---- Per-Bed Complete Details, Allocation, History & Documents ----
+async function buildBedDossier(bedId) {
+  const bed = await Bed.findById(bedId).populate({
+    path: 'room',
+    populate: [{ path: 'block' }, { path: 'property' }],
+  });
+  if (!bed) throw new HttpError(404, 'Bed not found');
+
+  const [allocations, settings] = await Promise.all([
+    Tenant.find({ bed: bed._id }).sort({ joinedOn: -1, createdAt: -1 }),
+    getSettings(),
+  ]);
+
+  const tenantIds = allocations.map((t) => t._id);
+  const [payments, settlements, leaves] = tenantIds.length
+    ? await Promise.all([
+        Payment.find({ tenant: { $in: tenantIds } }).sort({ month: -1, createdAt: -1 }),
+        Settlement.find({ $or: [{ tenant: { $in: tenantIds } }, { bed: bed._id }] }).sort({ checkoutDate: -1 }),
+        Leave.find({ tenant: { $in: tenantIds } }).sort({ createdAt: -1 }),
+      ])
+    : [[], [], []];
+
+  const sharingType = bed.room?.sharingType || 2;
+  const tier = settings.sharingDefaults?.find((d) => d.sharingType === sharingType);
+
+  let totalRevenueCollected = 0;
+  let totalPendingDues = 0;
+  let totalDocuments = bed.documents?.length || 0;
+
+  const formattedAllocations = allocations.map((t) => {
+    const tId = String(t._id);
+    const tPayments = payments.filter((p) => String(p.tenant) === tId).map((p) => {
+      const paid = p.paidAmount != null ? p.paidAmount : (p.status === 'paid' ? p.total : 0);
+      const balance = Math.max(0, p.total - paid);
+      return {
+        id: p._id,
+        month: p.month,
+        kind: p.kind,
+        rent: p.rent,
+        food: p.food,
+        electricity: p.electricity,
+        total: p.total,
+        paidAmount: paid,
+        balanceRemaining: balance,
+        status: p.status,
+        dueDate: p.dueDate,
+        paidAt: p.paidAt,
+        method: p.method,
+        receiptNo: p.receiptNo,
+        transactions: p.transactions || [],
+      };
+    });
+
+    const totalBilled = tPayments.reduce((s, p) => s + p.total, 0);
+    const totalPaid = tPayments.reduce((s, p) => s + p.paidAmount, 0);
+    const pendingDues = tPayments.reduce((s, p) => s + p.balanceRemaining, 0);
+    totalRevenueCollected += totalPaid;
+    totalPendingDues += pendingDues;
+
+    const settlement = settlements.find((s) => String(s.tenant) === tId) || null;
+    const tLeaves = leaves.filter((l) => String(l.tenant) === tId);
+
+    const kycCount =
+      (t.docs?.idProof ? 1 : 0) +
+      (t.docs?.photo ? 1 : 0) +
+      (t.docs?.agreement ? 1 : 0);
+    const customDocsCount = t.documents?.length || 0;
+    const receiptsCount = tPayments.filter((p) => p.paidAmount > 0).length;
+    totalDocuments += kycCount + customDocsCount + receiptsCount + (settlement ? 1 : 0);
+
+    return {
+      _id: t._id,
+      id: t._id,
+      name: t.name,
+      phone: t.phone,
+      status: t.status,
+      rent: t.rent,
+      foodCharge: t.foodCharge || 0,
+      deposit: t.deposit || 0,
+      bookingAmount: t.bookingAmount || 0,
+      joinedOn: t.joinedOn,
+      leftOn: t.leftOn,
+      inviteToken: t.inviteToken || null,
+      invitePath: t.inviteToken ? `/onboard/${t.inviteToken}` : null,
+      aadhaarNumber: t.aadhaarNumber || '',
+      permanentAddress: t.permanentAddress || '',
+      collegeOrOffice: t.collegeOrOffice || '',
+      notes: t.notes || '',
+      parent: t.parent || {},
+      notice: t.notice || null,
+      noticeDate: t.noticeDate || null,
+      docs: t.docs || { policeVerification: 'pending' },
+      documents: t.documents || [],
+      payments: tPayments,
+      totalBilled,
+      totalPaid,
+      pendingDues,
+      settlement,
+      leaves: tLeaves,
+    };
+  });
+
+  const currentAllocation =
+    formattedAllocations.find((a) => ['invited', 'active', 'notice'].includes(a.status)) || null;
+
+  return {
+    bed: {
+      id: bed._id,
+      label: bed.label,
+      rent: bed.rent,
+      deposit: bed.deposit ?? tier?.deposit ?? (bed.rent * 2),
+      bookingAmount: tier?.bookingAmount ?? 1500,
+      status: bed.status,
+      vacantSince: bed.vacantSince,
+      notes: bed.notes || '',
+      documents: bed.documents || [],
+    },
+    room: bed.room
+      ? {
+          id: bed.room._id,
+          number: bed.room.number,
+          floor: bed.room.floor ?? 0,
+          sharingType,
+          initialReading: bed.room.initialReading || 0,
+        }
+      : null,
+    block: bed.room?.block
+      ? { id: bed.room.block._id, name: bed.room.block.name }
+      : { id: null, name: 'Main Wing' },
+    property: bed.room?.property
+      ? { id: bed.room.property._id, name: bed.room.property.name, address: bed.room.property.address, city: bed.room.property.city }
+      : null,
+    currentAllocation,
+    allocations: formattedAllocations,
+    stats: {
+      totalAllocations: formattedAllocations.length,
+      pastAllocations: formattedAllocations.filter((a) => a.status === 'left').length,
+      totalRevenueCollected,
+      totalPendingDues,
+      totalDocuments,
+    },
+  };
+}
+
+r.get('/beds/:id/details', wrap(async (req, res) => {
+  res.json(await buildBedDossier(req.params.id));
+}));
+
+r.put('/beds/:id/details', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id).populate('room');
+  if (!bed) throw new HttpError(404, 'Bed not found');
+
+  const { label, rent, deposit, notes, syncCurrentTenantRent } = req.body;
+  if (label !== undefined && String(label).trim()) bed.label = String(label).trim();
+  if (rent !== undefined && Number(rent) >= 0) bed.rent = Number(rent);
+  if (deposit !== undefined) {
+    bed.deposit = deposit === '' || deposit === null ? undefined : Math.max(0, Number(deposit));
+  }
+  if (notes !== undefined) bed.notes = String(notes || '').trim();
+  await bed.save();
+
+  if (syncCurrentTenantRent && rent !== undefined && Number(rent) >= 0) {
+    await Tenant.updateMany(
+      { bed: bed._id, status: { $in: ['invited', 'active', 'notice'] } },
+      { rent: Number(rent) },
+    );
+  }
+
+  res.json({ ok: true, dossier: await buildBedDossier(bed._id) });
+}));
+
+r.post('/beds/:id/allocate', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id).populate('room');
+  if (!bed) throw new HttpError(404, 'Bed not found');
+
+  const {
+    mode = 'active', // 'active' | 'invited' | 'historical'
+    name,
+    phone: rawPhone,
+    rent: customRent,
+    foodCharge = 0,
+    deposit: customDeposit,
+    bookingAmount = 2000,
+    joinedOn,
+    leftOn,
+    aadhaarNumber = '',
+    permanentAddress = '',
+    collegeOrOffice = '',
+    parent = {},
+    notes = '',
+    docs = {},
+    documents = [],
+    initialPaidAmount = 0,
+    initialPaymentMethod = 'cash',
+    initialPaymentRef = '',
+    historicalPaidAmount = 0,
+    settlementDeductions = 0,
+    settlementNotes = '',
+  } = req.body;
+
+  if (!['active', 'invited', 'historical'].includes(mode)) {
+    throw new HttpError(400, 'Invalid allocation mode');
+  }
+  if (!String(name || '').trim()) throw new HttpError(400, 'Tenant name is required');
+
+  const cleanPhone = normPhone(rawPhone || '');
+  if (mode !== 'historical' && cleanPhone.length !== 10) {
+    throw new HttpError(400, 'Please enter a valid 10-digit mobile number');
+  }
+
+  const finalRent = Number(customRent != null && customRent !== '' ? customRent : bed.rent || 7500);
+  if (!(finalRent > 0)) throw new HttpError(400, 'Monthly rent must be greater than 0');
+  const finalDeposit = Number(customDeposit != null && customDeposit !== '' ? customDeposit : (bed.deposit ?? finalRent * 2));
+  const finalFood = Math.max(0, Number(foodCharge || 0));
+
+  const wsData = await ensureDefaultWorkspaceAndProperties(req.user);
+
+  if (mode === 'historical') {
+    const startDt = joinedOn ? new Date(joinedOn) : new Date(Date.now() - 90 * 86400000);
+    const endDt = leftOn ? new Date(leftOn) : new Date();
+    const tenant = await Tenant.create({
+      name: String(name).trim(),
+      phone: cleanPhone || String(rawPhone || '0000000000').trim(),
+      room: bed.room?._id,
+      bed: bed._id,
+      rent: finalRent,
+      foodCharge: finalFood,
+      deposit: finalDeposit,
+      bookingAmount: Number(bookingAmount || 0),
+      joinedOn: startDt,
+      leftOn: endDt,
+      status: 'left',
+      aadhaarNumber: String(aadhaarNumber || '').trim(),
+      permanentAddress: String(permanentAddress || '').trim(),
+      collegeOrOffice: String(collegeOrOffice || '').trim(),
+      notes: String(notes || '').trim(),
+      parent: {
+        fatherName: String(parent.fatherName || '').trim(),
+        fatherPhone: String(parent.fatherPhone || '').trim(),
+        motherName: String(parent.motherName || '').trim(),
+        motherPhone: String(parent.motherPhone || '').trim(),
+        parentAddress: String(parent.parentAddress || '').trim(),
+      },
+      docs: {
+        idProof: docs.idProof || undefined,
+        photo: docs.photo || undefined,
+        agreement: docs.agreement || undefined,
+        policeVerification: ['pending', 'submitted', 'done'].includes(docs.policeVerification) ? docs.policeVerification : 'done',
+      },
+      documents: Array.isArray(documents)
+        ? documents.filter((d) => d?.file && d?.title).map((d) => ({
+            title: String(d.title).trim(),
+            category: d.category || 'other',
+            file: d.file,
+            notes: String(d.notes || '').trim(),
+            uploadedBy: req.user._id,
+          }))
+        : [],
+    });
+
+    const histPaid = Number(historicalPaidAmount || 0);
+    const histMonth = endDt.toISOString().slice(0, 7);
+    if (histPaid > 0) {
+      const rNo = receiptNo(histMonth);
+      await Payment.create({
+        tenant: tenant._id,
+        month: histMonth,
+        kind: 'rent',
+        rent: histPaid,
+        food: 0,
+        electricity: 0,
+        total: histPaid,
+        paidAmount: histPaid,
+        status: 'paid',
+        dueDate: endDt,
+        paidAt: endDt,
+        method: 'cash',
+        receiptNo: rNo,
+        transactions: [{
+          amount: histPaid,
+          paidAt: endDt,
+          method: 'cash',
+          receiptNo: rNo,
+          recordedBy: req.user._id,
+          note: 'Historical rent recorded by owner',
+        }],
+      });
+    }
+
+    const dedAmt = Math.max(0, Number(settlementDeductions || 0));
+    if (finalDeposit > 0 || dedAmt > 0 || settlementNotes) {
+      await Settlement.create({
+        tenant: tenant._id,
+        settlementNo: settlementNo(),
+        room: bed.room?._id,
+        bed: bed._id,
+        checkoutDate: endDt,
+        depositHeld: finalDeposit,
+        pendingDues: 0,
+        deductions: dedAmt > 0 ? [{ category: 'other', title: settlementNotes || 'Checkout deductions', amount: dedAmt }] : [],
+        totalDeductions: dedAmt,
+        netRefundable: finalDeposit - dedAmt,
+        refundStatus: finalDeposit - dedAmt >= 0 ? 'refunded' : 'collected_extra',
+        refundMethod: 'upi',
+        settledBy: req.user._id,
+        notes: String(settlementNotes || 'Historical checkout record').trim(),
+      });
+    }
+
+    await logActivity({
+      workspace: wsData?.workspace?._id,
+      property: bed.room?.property,
+      performedBy: req.user._id,
+      actionType: 'bed_history_added',
+      description: `Added historical allocation (${tenant.name}) to Bed ${bed.label}`,
+    });
+
+    return res.status(201).json({ ok: true, tenant, dossier: await buildBedDossier(bed._id) });
+  }
+
+  // Live allocation ('active' or 'invited')
+  const claimed = await Bed.findOneAndUpdate(
+    { _id: bed._id, status: 'vacant' },
+    { status: 'occupied', vacantSince: null, rent: finalRent },
+    { new: true },
+  );
+  if (!claimed) throw new HttpError(409, 'This bed is already occupied or on notice');
+
+  try {
+    let user = await User.findOne({ phone: cleanPhone });
+    if (user && user.role !== 'tenant') {
+      throw new HttpError(409, 'This phone number belongs to a staff member');
+    }
+    if (user && (await Tenant.exists({ user: user._id, status: { $in: ['invited', 'active', 'notice'] } }))) {
+      throw new HttpError(409, 'This tenant is already assigned to another active bed');
+    }
+
+    if (user) {
+      user.active = true;
+      user.name = String(name).trim();
+      await user.save();
+    } else {
+      user = await User.create({ phone: cleanPhone, name: String(name).trim(), role: 'tenant' });
+    }
+
+    const inviteToken = mode === 'invited' ? crypto.randomBytes(16).toString('hex') : undefined;
+    const joinDt = joinedOn ? new Date(joinedOn) : new Date();
+
+    const tenant = await Tenant.create({
+      user: user._id,
+      name: String(name).trim(),
+      phone: cleanPhone,
+      room: bed.room?._id,
+      bed: bed._id,
+      rent: finalRent,
+      foodCharge: finalFood,
+      deposit: finalDeposit,
+      bookingAmount: Number(bookingAmount || 2000),
+      joinedOn: joinDt,
+      status: mode,
+      inviteToken,
+      aadhaarNumber: String(aadhaarNumber || '').trim(),
+      permanentAddress: String(permanentAddress || '').trim(),
+      collegeOrOffice: String(collegeOrOffice || '').trim(),
+      notes: String(notes || '').trim(),
+      parent: {
+        fatherName: String(parent.fatherName || '').trim(),
+        fatherPhone: String(parent.fatherPhone || '').trim(),
+        motherName: String(parent.motherName || '').trim(),
+        motherPhone: String(parent.motherPhone || '').trim(),
+        parentAddress: String(parent.parentAddress || '').trim(),
+      },
+      docs: {
+        idProof: docs.idProof || undefined,
+        photo: docs.photo || undefined,
+        agreement: docs.agreement || undefined,
+        policeVerification: ['pending', 'submitted', 'done'].includes(docs.policeVerification) ? docs.policeVerification : 'pending',
+      },
+      documents: Array.isArray(documents)
+        ? documents.filter((d) => d?.file && d?.title).map((d) => ({
+            title: String(d.title).trim(),
+            category: d.category || 'other',
+            file: d.file,
+            notes: String(d.notes || '').trim(),
+            uploadedBy: req.user._id,
+          }))
+        : [],
+    });
+
+    if (mode === 'active') {
+      const m = joinDt.toISOString().slice(0, 7);
+      await ensureDues(m, tenant._id);
+      const payAmt = Number(initialPaidAmount || 0);
+      if (payAmt > 0) {
+        const payDoc = await Payment.findOne({ tenant: tenant._id, month: m, kind: 'rent' });
+        if (payDoc) {
+          const capped = Math.min(payAmt, payDoc.total);
+          await recordPaymentTransaction(payDoc._id, {
+            amount: capped,
+            method: ['cash', 'upi_owner', 'cheque', 'neft'].includes(initialPaymentMethod) ? initialPaymentMethod : 'cash',
+            reference: initialPaymentRef,
+            note: 'Initial payment during bed allocation',
+            recordedBy: req.user._id,
+          });
+        }
+      }
+      await sendWhatsApp(cleanPhone, 'welcome', { name: tenant.name });
+    } else {
+      await sendWhatsApp(cleanPhone, 'onboarding_invite', {
+        name: tenant.name,
+        room: bed.room?.number,
+        bed: bed.label,
+        inviteToken,
+      });
+    }
+
+    await logActivity({
+      workspace: wsData?.workspace?._id,
+      property: bed.room?.property,
+      performedBy: req.user._id,
+      targetUser: user._id,
+      actionType: 'bed_allocated',
+      description: `Allocated Bed ${bed.label} to ${tenant.name} at ₹${finalRent}/mo (${mode})`,
+    });
+
+    res.status(201).json({
+      ok: true,
+      tenant,
+      inviteToken,
+      invitePath: inviteToken ? `/onboard/${inviteToken}` : null,
+      dossier: await buildBedDossier(bed._id),
+    });
+  } catch (err) {
+    await Bed.updateOne({ _id: bed._id }, { status: 'vacant', vacantSince: new Date() });
+    throw err;
+  }
+}));
+
+r.patch('/allocations/:tenantId', wrap(async (req, res) => {
+  const t = await Tenant.findById(req.params.tenantId);
+  if (!t) throw new HttpError(404, 'Allocation record not found');
+
+  const {
+    name,
+    phone,
+    rent,
+    foodCharge,
+    deposit,
+    bookingAmount,
+    joinedOn,
+    leftOn,
+    aadhaarNumber,
+    permanentAddress,
+    collegeOrOffice,
+    notes,
+    parent,
+    docs,
+    syncBedRent,
+  } = req.body;
+
+  if (name !== undefined && String(name).trim()) t.name = String(name).trim();
+  if (phone !== undefined && String(phone).trim()) {
+    const clean = normPhone(phone);
+    t.phone = clean.length === 10 ? clean : String(phone).trim();
+  }
+  if (rent !== undefined && Number(rent) > 0) t.rent = Number(rent);
+  if (foodCharge !== undefined && Number(foodCharge) >= 0) t.foodCharge = Number(foodCharge);
+  if (deposit !== undefined && Number(deposit) >= 0) t.deposit = Number(deposit);
+  if (bookingAmount !== undefined && Number(bookingAmount) >= 0) t.bookingAmount = Number(bookingAmount);
+  if (joinedOn) t.joinedOn = new Date(joinedOn);
+  if (leftOn !== undefined) t.leftOn = leftOn ? new Date(leftOn) : undefined;
+  if (aadhaarNumber !== undefined) t.aadhaarNumber = String(aadhaarNumber || '').trim();
+  if (permanentAddress !== undefined) t.permanentAddress = String(permanentAddress || '').trim();
+  if (collegeOrOffice !== undefined) t.collegeOrOffice = String(collegeOrOffice || '').trim();
+  if (notes !== undefined) t.notes = String(notes || '').trim();
+
+  if (parent && typeof parent === 'object') {
+    t.parent = {
+      ...(t.parent?.toObject ? t.parent.toObject() : t.parent || {}),
+      ...(parent.fatherName !== undefined ? { fatherName: String(parent.fatherName || '').trim() } : {}),
+      ...(parent.fatherPhone !== undefined ? { fatherPhone: String(parent.fatherPhone || '').trim() } : {}),
+      ...(parent.motherName !== undefined ? { motherName: String(parent.motherName || '').trim() } : {}),
+      ...(parent.motherPhone !== undefined ? { motherPhone: String(parent.motherPhone || '').trim() } : {}),
+      ...(parent.parentAddress !== undefined ? { parentAddress: String(parent.parentAddress || '').trim() } : {}),
+    };
+  }
+
+  if (docs && typeof docs === 'object') {
+    if (!t.docs) t.docs = {};
+    if (docs.idProof !== undefined) t.docs.idProof = docs.idProof || undefined;
+    if (docs.photo !== undefined) t.docs.photo = docs.photo || undefined;
+    if (docs.agreement !== undefined) t.docs.agreement = docs.agreement || undefined;
+    if (['pending', 'submitted', 'done'].includes(docs.policeVerification)) {
+      t.docs.policeVerification = docs.policeVerification;
+    }
+  }
+
+  await t.save();
+
+  if (syncBedRent && rent !== undefined && Number(rent) > 0 && t.bed && ['invited', 'active', 'notice'].includes(t.status)) {
+    await Bed.findByIdAndUpdate(t.bed, { rent: Number(rent) });
+  }
+
+  res.json({ ok: true, tenant: t, dossier: t.bed ? await buildBedDossier(t.bed) : null });
+}));
+
+r.delete('/allocations/:tenantId', wrap(async (req, res) => {
+  const t = await Tenant.findById(req.params.tenantId);
+  if (!t) throw new HttpError(404, 'Allocation record not found');
+  if (t.status !== 'left') {
+    throw new HttpError(400, 'Active allocations must be checked out before removing from history');
+  }
+  const bedId = t.bed;
+  await Promise.all([
+    Payment.deleteMany({ tenant: t._id }),
+    Settlement.deleteMany({ tenant: t._id }),
+    Leave.deleteMany({ tenant: t._id }),
+    Tenant.findByIdAndDelete(t._id),
+  ]);
+  res.json({ ok: true, dossier: bedId ? await buildBedDossier(bedId) : null });
+}));
+
+r.post('/allocations/:tenantId/documents', wrap(async (req, res) => {
+  const t = await Tenant.findById(req.params.tenantId);
+  if (!t) throw new HttpError(404, 'Allocation record not found');
+  const { title, category = 'other', file, notes = '' } = req.body;
+  if (!file) throw new HttpError(400, 'Please upload a document file');
+  if (!String(title || '').trim()) throw new HttpError(400, 'Document title is required');
+
+  if (!t.documents) t.documents = [];
+  t.documents.push({
+    title: String(title).trim(),
+    category,
+    file,
+    notes: String(notes || '').trim(),
+    uploadedBy: req.user._id,
+  });
+  await t.save();
+  res.status(201).json({ ok: true, dossier: t.bed ? await buildBedDossier(t.bed) : null });
+}));
+
+r.delete('/allocations/:tenantId/documents/:docId', wrap(async (req, res) => {
+  const t = await Tenant.findById(req.params.tenantId);
+  if (!t) throw new HttpError(404, 'Allocation record not found');
+  t.documents = (t.documents || []).filter((d) => String(d._id) !== String(req.params.docId));
+  await t.save();
+  res.json({ ok: true, dossier: t.bed ? await buildBedDossier(t.bed) : null });
+}));
+
+r.post('/beds/:id/documents', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id);
+  if (!bed) throw new HttpError(404, 'Bed not found');
+  const { title, category = 'inventory', file, notes = '' } = req.body;
+  if (!file) throw new HttpError(400, 'Please upload a document file');
+  if (!String(title || '').trim()) throw new HttpError(400, 'Document title is required');
+
+  if (!bed.documents) bed.documents = [];
+  bed.documents.push({
+    title: String(title).trim(),
+    category,
+    file,
+    notes: String(notes || '').trim(),
+    uploadedBy: req.user._id,
+  });
+  await bed.save();
+  res.status(201).json({ ok: true, dossier: await buildBedDossier(bed._id) });
+}));
+
+r.delete('/beds/:id/documents/:docId', wrap(async (req, res) => {
+  const bed = await Bed.findById(req.params.id);
+  if (!bed) throw new HttpError(404, 'Bed not found');
+  bed.documents = (bed.documents || []).filter((d) => String(d._id) !== String(req.params.docId));
+  await bed.save();
+  res.json({ ok: true, dossier: await buildBedDossier(bed._id) });
 }));
 
 // ---- settings ----
