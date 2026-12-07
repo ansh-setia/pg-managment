@@ -16,7 +16,11 @@ export default function Login({ onLogin }) {
     try { await fn(); } catch (e) { setErr(e.message); } finally { setBusy(false); }
   };
   const sendOtp = () => run(async () => {
-    const r = await api('/auth/request-otp', { method: 'POST', body: { phone } });
+    const r = await api('/auth/request-otp', { method: 'POST', body: { phone, role } });
+    if (r.devNoAccount) {
+      setErr(r.devMessage || 'No active account found for this mobile number.');
+      return;
+    }
     setOtpLength(r.otpLength);
     if (r.devOtp) {
       setHint(r.devOtp);
@@ -56,6 +60,8 @@ export default function Login({ onLogin }) {
               disabled={step === 'otp'}
               onClick={() => {
                 setRole(r.id);
+                setErr('');
+                setHint('');
                 // Pre-fill demo numbers for convenience
                 if (!phone || ['9000000001', '9000000002', '9000000011'].includes(phone)) {
                   setPhone(r.id === 'malik' ? '9000000001' : r.id === 'manager' ? '9000000002' : '9000000011');

@@ -13,10 +13,28 @@ const hash = (phone, otp) => crypto.createHash('sha256').update(`${phone}:${otp}
 
 r.post('/request-otp', limiter, wrap(async (req, res) => {
   const phone = normPhone(req.body.phone);
+  const { role } = req.body;
   if (phone.length !== 10) throw new HttpError(400, 'Please enter a 10-digit mobile number');
   const out = { ok: true, otpLength: config.otpLength };
   const user = await User.findOne({ phone, active: true });
-  if (!user) return res.json(out); // same reply either way, so numbers can't be probed
+  if (!user) {
+    if (config.otpDev) {
+      return res.json({
+        ...out,
+        devNoAccount: true,
+        devMessage: `No active account found for ${phone}. Add this Manager or Student from the Owner portal first (or run seed).`,
+      });
+    }
+    return res.json(out); // same reply either way, so numbers can't be probed
+  }
+  if (config.otpDev && role && user.role !== role) {
+    const label = (r) => (r === 'malik' ? 'Owner' : r === 'manager' ? 'Manager' : 'Tenant');
+    return res.json({
+      ...out,
+      devNoAccount: true,
+      devMessage: `${phone} is registered as ${label(user.role)}, not ${label(role)}. Switch to the ${label(user.role)} tab.`,
+    });
+  }
 
   const last = await OtpCode.findOne({ phone });
   if (last && Date.now() - last.createdAt.getTime() < 30000) throw new HttpError(429, 'Please wait 30 seconds before requesting another OTP');
